@@ -11,14 +11,25 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m unittest discover -s tests -v
+
+      - name: Install test dependencies
+        run: python -m pip install pytest
+
+      - name: Run MCP Catalogue Diff unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run event dedupe tests
+        run: python -m pytest event_dedupe -v
+
       - name: Run sample drift check
         run: |
           python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json --json-out report.json || true
