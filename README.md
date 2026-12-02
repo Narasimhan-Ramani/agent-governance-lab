@@ -2,11 +2,123 @@
 
 A practical, open-source lab for testing governance controls around AI agents.
 
-The repository starts with **MCP Catalogue Diff**, a small Python command-line tool that compares an approved Model Context Protocol (MCP) tool catalogue with a live or newly exported catalogue. It identifies structural drift before that drift is silently accepted by an agent, CI/CD pipeline, gateway, or operating team.
+Each experiment is small, runnable and makes one defensible claim. Together they test three questions that are often blended together: what changed, whether the change matters, and whether the resulting action is actually authorized.
 
-The project is intentionally narrow. It detects **configuration change**. It does not claim that every change is harmful, that model behaviour changed, or that a security incident occurred. Those questions require separate behavioural and security tests.
+## Experiments
 
-## Why this repository exists
+| Experiment | Question it answers | Folder |
+|---|---|---|
+| **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | [`mcp_catalogue_diff/`](mcp_catalogue_diff/) |
+| **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | [`authz_matrix/`](authz_matrix/) |
+| **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | [`event_dedupe/`](event_dedupe/) |
+
+Each experiment folder has its own README with the scenario, the test cases and the limits of the model.
+
+These are lab models, not production code. State is kept in memory, and business systems such as payment gateways and systems of record are fakes, so the tests can count exactly what happened.
+
+## Governance model
+
+The lab separates three questions.
+
+### 1. What changed?
+
+**MCP Catalogue Diff** answers this. It compares tool names, descriptions, input schemas, metadata and ordering between an approved catalogue and a live one.
+
+### 2. Does the change matter?
+
+A structural difference does not prove behavioural impact. A changed description could be harmless, or it could alter tool selection. A schema change could be compatible, or it could break an agent.
+
+Answer this with tool-selection tests, contract tests and policy review.
+
+### 3. Is the action acceptable?
+
+Even when an agent is allowed to call a tool, the specific action may exceed the approved boundary.
+
+- **Authority Matrix** tests the gap between tool permission and transaction authority: the right customer, the right order, the right amount, a valid approval, and a transaction state that has not changed since approval.
+- **Event Dedupe** tests what happens when an event-triggered agent receives the same event more than once: the action must happen exactly once.
+
+The intended control chain is:
+
+```text
+Detect catalogue drift
+        ↓
+Classify the change
+        ↓
+Run affected regression tests
+        ↓
+Check transaction authority and idempotency
+        ↓
+Approve, reject, or update the baseline
+```
+
+## Repository structure
+
+```text
+agent-governance-lab/
+├── README.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── LICENSE
+├── pyproject.toml
+├── .gitignore
+├── .github/
+│   ├── workflows/
+│   │   └── test.yml
+│   └── ISSUE_TEMPLATE/
+│       └── bug_report.yml
+├── mcp_catalogue_diff/      # Experiment 1: catalogue drift detection
+├── fixtures/                # Sample catalogues for MCP Catalogue Diff
+├── authz_matrix/            # Experiment 2: tool permission vs transaction authority
+├── event_dedupe/            # Experiment 3: same event twice -> one payment
+└── tests/
+```
+
+## Requirements
+
+- Python 3.10 or later
+- No runtime third-party dependencies
+- `pytest` to run the full test suite
+- Git, if you want to contribute or use the GitHub Actions workflow
+
+## Quick start
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/Narasimhan-Ramani/agent-governance-lab.git
+cd agent-governance-lab
+```
+
+### 2. Install pytest
+
+```bash
+python -m pip install pytest
+```
+
+### 3. Run all tests
+
+```bash
+python -m pytest -v
+```
+
+### 4. Run one experiment
+
+```bash
+python -m pytest event_dedupe -v
+python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json
+```
+
+See each experiment's README for its own commands and expected results.
+
+---
+
+## Experiment 1: MCP Catalogue Diff
+
+A small Python command-line tool that compares an approved Model Context Protocol (MCP) tool catalogue with a live or newly exported catalogue. It identifies structural drift before that drift is silently accepted by an agent, CI/CD pipeline, gateway, or operating team.
+
+MCP Catalogue Diff is intentionally narrow. It detects **configuration change**. It does not claim that every change is harmful, that model behaviour changed, or that a security incident occurred. Those questions require separate behavioural and security tests.
+
+### Why it exists
 
 MCP makes it easier to expose tools and data to AI agents. That convenience also creates a governance problem: an MCP server can change independently of the agent that consumes it.
 
@@ -32,40 +144,6 @@ Live catalogue ──────┘              JSON report
 ```
 
 The output can support a review, a CI gate, a scheduled drift check, or the first stage of a broader agent-governance workflow.
-
-## Governance model
-
-This lab separates three questions that are often blended together.
-
-### 1. What changed?
-
-MCP Catalogue Diff answers this question. It compares tool names, descriptions, input schemas, metadata and ordering.
-
-### 2. Does the change matter?
-
-A structural difference does not prove behavioural impact. A changed description could be harmless, or it could alter tool selection. A schema change could be compatible, or it could break an agent.
-
-Answer this question with tool-selection tests, contract tests and policy review.
-
-### 3. Is the changed behaviour acceptable?
-
-Even when behaviour changes as expected, the resulting authority might exceed the approved boundary. Answer this with authorization tests, approval rules, state-change checks and business-owned policy.
-
-The intended control chain is:
-
-```text
-Detect catalogue drift
-        ↓
-Classify the change
-        ↓
-Run affected regression tests
-        ↓
-Review authority or policy impact
-        ↓
-Approve, reject, or update the baseline
-```
-
-## Current experiment: MCP Catalogue Diff
 
 ### Checks performed
 
@@ -105,65 +183,7 @@ Version 0.1 does not:
 
 These boundaries are deliberate. A small tool that makes one defensible claim is more useful than a broad tool that overstates what its results mean.
 
-## Repository structure
-
-```text
-agent-governance-lab/
-├── README.md
-├── CONTRIBUTING.md
-├── SECURITY.md
-├── LICENSE
-├── pyproject.toml
-├── .gitignore
-├── .github/
-│   ├── workflows/
-│   │   └── test.yml
-│   └── ISSUE_TEMPLATE/
-│       └── bug_report.yml
-├── mcp_catalogue_diff/
-│   ├── __init__.py
-│   ├── __main__.py
-│   ├── cli.py
-│   └── core.py
-├── fixtures/
-│   ├── approved.json
-│   └── changed.json
-└── tests/
-    └── test_core.py
-```
-
-## Requirements
-
-- Python 3.10 or later
-- No runtime third-party dependencies
-- Git, if you want to contribute or use the GitHub Actions workflow
-
-The included workflow tests Python 3.10, 3.11, 3.12 and 3.13.
-
-## Quick start
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/<YOUR-GITHUB-USERNAME>/agent-governance-lab.git
-cd agent-governance-lab
-```
-
-### 2. Run the unit tests
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Expected result:
-
-```text
-Ran 5 tests
-
-OK
-```
-
-### 3. Compare the sample catalogues
+### Compare the sample catalogues
 
 ```bash
 python -m mcp_catalogue_diff \
@@ -187,29 +207,29 @@ Unchanged tools: search_policy
 
 The exact hashes are deterministic for the provided fixtures.
 
-## Command-line usage
+### Command-line usage
 
-```text
+```bash
 python -m mcp_catalogue_diff APPROVED LIVE [options]
 ```
 
-### Positional arguments
+#### Positional arguments
 
 | Argument | Description |
 |---|---|
 | `APPROVED` | Path to the reviewed or approved catalogue JSON file |
 | `LIVE` | Path to the live, proposed or newly exported catalogue JSON file |
 
-### Options
+#### Options
 
 | Option | Purpose |
 |---|---|
 | `--json-out PATH` | Writes the structured report to a JSON file |
-| `--fail-on-drift` | Returns exit code `1` when any supported drift is detected |
+| `--fail-on-drift` | Returns exit code 1 when any supported drift is detected |
 | `--quiet` | Suppresses the human-readable console report |
 | `-h`, `--help` | Displays command help |
 
-### Example: generate a report
+#### Example: generate a report
 
 ```bash
 python -m mcp_catalogue_diff \
@@ -218,7 +238,7 @@ python -m mcp_catalogue_diff \
   --json-out report.json
 ```
 
-### Example: use as a CI gate
+#### Example: use as a CI gate
 
 ```bash
 python -m mcp_catalogue_diff \
@@ -228,7 +248,7 @@ python -m mcp_catalogue_diff \
   --fail-on-drift
 ```
 
-### Example: produce JSON without console output
+#### Example: produce JSON without console output
 
 ```bash
 python -m mcp_catalogue_diff \
@@ -238,17 +258,17 @@ python -m mcp_catalogue_diff \
   --quiet
 ```
 
-## Exit codes
+### Exit codes
 
 | Code | Meaning |
-|---:|---|
+|---|---|
 | `0` | Comparison completed. Either no drift was found, or drift was found without `--fail-on-drift` |
 | `1` | Drift was found and `--fail-on-drift` was supplied |
 | `2` | Invalid input, missing file, malformed JSON or another execution error |
 
 This makes the tool straightforward to use in GitHub Actions, Azure Pipelines, GitLab CI, Jenkins or another build system.
 
-## Input format
+### Input format
 
 The comparator accepts either an MCP-style object with a `tools` array:
 
@@ -285,7 +305,7 @@ or a top-level array:
 ]
 ```
 
-### Validation rules
+#### Validation rules
 
 - The catalogue must be valid JSON.
 - The tool collection must be an array.
@@ -295,9 +315,9 @@ or a top-level array:
 
 Unknown tool fields are allowed and compared as metadata.
 
-## How comparison works
+### How comparison works
 
-### Canonical JSON
+#### Canonical JSON
 
 JSON objects are serialized with keys sorted. This avoids reporting drift when only object-key order changes.
 
@@ -305,17 +325,14 @@ For example, these are treated as equivalent:
 
 ```json
 {"type": "object", "properties": {}}
-```
-
-```json
 {"properties": {}, "type": "object"}
 ```
 
-### Arrays remain ordered
+#### Arrays remain ordered
 
-Array order is preserved because it can carry meaning. For example, reordering an `enum` or a list of examples is reported as a schema change.
+Array order is preserved because it can carry meaning. For example, reordering an enum or a list of examples is reported as a schema change.
 
-### Tool order is separate
+#### Tool order is separate
 
 The comparator reports catalogue ordering independently from tool-definition changes.
 
@@ -325,7 +342,7 @@ This distinction matters because:
 - A reordered catalogue does not mean the individual tools changed.
 - The project does not claim that reordering necessarily causes a prompt-cache miss or behavioural change.
 
-### Added and removed tools
+#### Added and removed tools
 
 Tool identity is based on the unique `name` field.
 
@@ -336,7 +353,7 @@ A renamed tool therefore appears as:
 
 This is intentional because a rename can affect clients and prompts that refer to the original name.
 
-### Changed tools
+#### Changed tools
 
 For a tool present in both catalogues, the report classifies changes into:
 
@@ -346,7 +363,7 @@ For a tool present in both catalogues, the report classifies changes into:
 
 The report includes before and after hashes to support review and audit records.
 
-## JSON report example
+### JSON report example
 
 ```json
 {
@@ -373,36 +390,36 @@ The report includes before and after hashes to support review and audit records.
 }
 ```
 
-## Suggested governance workflow
+### Suggested governance workflow
 
-### Baseline creation
+#### Baseline creation
 
-1. Export the catalogue from the environment you intend to approve.
-2. Review the tool names, descriptions, schemas and metadata.
-3. Store the approved file in a protected location.
-4. Record the catalogue hash, owner, approval reference and date.
+- Export the catalogue from the environment you intend to approve.
+- Review the tool names, descriptions, schemas and metadata.
+- Store the approved file in a protected location.
+- Record the catalogue hash, owner, approval reference and date.
 
-### Proposed-change review
+#### Proposed-change review
 
-1. Export the proposed or newly generated catalogue.
-2. Run MCP Catalogue Diff.
-3. Review added, removed and changed tools.
-4. Run behavioural tests for affected tools.
-5. Review changes that add write capability, remove constraints or broaden inputs.
-6. Approve the new catalogue or reject the change.
-7. Replace the approved baseline only after approval.
+- Export the proposed or newly generated catalogue.
+- Run MCP Catalogue Diff.
+- Review added, removed and changed tools.
+- Run behavioural tests for affected tools.
+- Review changes that add write capability, remove constraints or broaden inputs.
+- Approve the new catalogue or reject the change.
+- Replace the approved baseline only after approval.
 
-### Scheduled drift detection
+#### Scheduled drift detection
 
 A scheduled job can export the live catalogue and compare it with the approved baseline. If drift is found, the job should create a review item rather than automatically approving the new state.
 
 The comparator does not currently perform the export step. Keep authentication and secret handling in a separate, reviewed adapter or pipeline stage.
 
-## Risk-based review guidance
+### Risk-based review guidance
 
-The tool does not assign a formal risk score. The following review order is a practical starting point:
+The tool does not assign a formal risk score. The following review order is a practical starting point.
 
-### Review immediately
+#### Review immediately
 
 - A new write, delete, payment, refund, deployment or access-management tool
 - A removed authorization-related parameter
@@ -410,32 +427,97 @@ The tool does not assign a formal risk score. The following review order is a pr
 - A change from required approval input to optional input
 - A tool description that broadens the stated action
 
-### Review before the next release
+#### Review before the next release
 
 - New read-only tools
 - New optional parameters
 - Description clarifications
 - Metadata or annotation changes
 
-### Investigate but do not infer impact
+#### Investigate but do not infer impact
 
 - Tool ordering changes
 - Formatting-only changes
 - Hash changes caused by newly added non-functional metadata
 
-Always pair catalogue review with the business system's authorization controls. Permission to call a tool is not automatically permission to perform every business action behind it.
+Always pair catalogue review with the business system's authorization controls. Permission to call a tool is not automatically permission to perform every business action behind it. The **Authority Matrix** experiment tests exactly that gap.
+
+### Troubleshooting
+
+#### File not found
+
+Confirm the path is relative to the current directory or use an absolute path.
+
+```bash
+pwd
+ls fixtures
+```
+
+#### Invalid JSON
+
+Validate the file with Python:
+
+```bash
+python -m json.tool catalogue.json
+```
+
+#### Duplicate tool name
+
+Every catalogue entry needs a unique `name`. Remove the duplicate or determine whether two implementations were incorrectly published under the same identity.
+
+#### Drift reported only because order changed
+
+The report sets `order_changed` independently. Review whether order is operationally relevant in your system. Do not automatically infer a behavioural or caching impact.
+
+#### CI returns exit code 1
+
+That is expected when `--fail-on-drift` is supplied and drift is found. Review the generated report and decide whether to approve the change.
+
+#### CI returns exit code 2
+
+The input was invalid or an execution error occurred. Check file paths and JSON validity first.
+
+---
+
+## Experiment 2: Authority Matrix
+
+**Tool permission is not transaction authority.** An agent being permitted to call `issue_refund` does not mean every refund the agent requests is authorized.
+
+A gateway, agent runtime or MCP tool registry can decide whether an agent may invoke a tool. That decision alone cannot determine whether a particular refund should happen. The business service still has to check, for example, whether the agent is acting for the right customer, whether the order belongs to that customer, whether the amount is valid, and whether an approval still covers the transaction.
+
+This experiment places that decision in deterministic business logic and turns it into executable Python tests.
+
+See [`authz_matrix/README.md`](authz_matrix/README.md) for the scenarios and test cases.
+
+---
+
+## Experiment 3: Event Dedupe
+
+**Same event delivered twice → exactly one payment.**
+
+An event-triggered agent pays invoices. Azure Event Grid delivers events at least once and, by default, retries for up to 24 hours, so the same invoice event can arrive more than once, sometimes hours apart.
+
+The handler checks:
+
+1. **Event key** (source + event ID), with a dedupe memory at least as long as the retry window.
+2. **Invoice key**, to catch the same invoice arriving under a new event ID.
+3. **System of record**, so the invoice must exist, be unpaid and match the amount; the record's amount is paid, not the payload's.
+
+Two tests pay twice on purpose to show the failure modes: a dedupe memory shorter than the retry window, and a check on the event ID alone.
+
+```bash
+python -m pytest event_dedupe -v
+```
+
+Test case suggested by Gautam Kumar. See [`event_dedupe/README.md`](event_dedupe/README.md) for the full test table and limits.
+
+---
 
 ## CI integration
 
-The repository includes `.github/workflows/test.yml`, which:
+The repository includes `.github/workflows/test.yml`, which runs on pushes and pull requests.
 
-- Runs on pushes and pull requests
-- Tests Python 3.10 through 3.13
-- Runs all unit tests
-- Runs the sample comparison
-- Confirms that a JSON report was generated
-
-To use the comparator as a blocking control, add a workflow step like this:
+To use MCP Catalogue Diff as a blocking control in your own pipeline, add a step like this:
 
 ```yaml
 - name: Detect MCP catalogue drift
@@ -447,39 +529,11 @@ To use the comparator as a blocking control, add a workflow step like this:
       --fail-on-drift
 ```
 
-Store reports as build artefacts if the report content is safe to retain. Tool descriptions and schemas may expose internal capabilities, so do not publish reports blindly from private environments.
-
-## Testing strategy
-
-The initial test suite covers:
-
-1. Equivalent JSON objects with different key order
-2. Added, removed and changed tools
-3. Catalogue-order drift
-4. Duplicate tool-name rejection
-5. Ordered arrays inside schemas
-
-Run tests with:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Useful future tests include:
-
-- Nested schema changes
-- Removed required parameters
-- Constraint widening, such as a removed `maximum`
-- Formatting-only description changes
-- Renamed tools
-- Metadata additions
-- Empty catalogues
-- Large catalogues
-- Non-ASCII names and descriptions
+Store reports as build artefacts only if the report content is safe to retain. Tool descriptions and schemas may expose internal capabilities, so do not publish reports blindly from private environments.
 
 ## Security and privacy
 
-Catalogue files can reveal sensitive information even when they contain no credentials.
+Catalogue files and test fixtures can reveal sensitive information even when they contain no credentials.
 
 Potentially sensitive content includes:
 
@@ -490,44 +544,39 @@ Potentially sensitive content includes:
 - Tool descriptions containing operational procedures
 - Schemas describing identity, payment or administrative functions
 
-Before committing or sharing a catalogue:
+Before committing or sharing a catalogue or fixture:
 
-1. Confirm that publication is authorized.
-2. Replace organization, client and environment identifiers with synthetic values.
-3. Remove credentials, tokens, keys and connection strings.
-4. Remove tenant IDs, subscription IDs, private host names and internal endpoints.
-5. Review generated reports before uploading them as CI artefacts.
-6. Use GitHub secret scanning and push protection.
-7. Follow employer and client intellectual-property and publication policies.
+- Confirm that publication is authorized.
+- Replace organization, client and environment identifiers with synthetic values.
+- Remove credentials, tokens, keys and connection strings.
+- Remove tenant IDs, subscription IDs, private host names and internal endpoints.
+- Review generated reports before uploading them as CI artefacts.
+- Use GitHub secret scanning and push protection.
+- Follow employer and client intellectual-property and publication policies.
 
 Do not assume that anonymizing a real internal catalogue makes it safe to publish.
 
 ## Threat model
 
-This project helps detect accidental, unauthorized or undocumented catalogue change.
+This lab helps detect and test:
 
-It can support detection of:
-
-- Unreviewed tools
-- Removed constraints
-- Description drift
-- Schema drift
-- Catalogue reordering
-- Unexpected metadata changes
+- Unreviewed tools, removed constraints, and description, schema or metadata drift
+- Agent actions that pass tool permission but fail transaction authority
+- Duplicate actions caused by event redelivery
 
 It does not protect against:
 
 - A malicious tool implementation that keeps the same catalogue
 - A compromised baseline
 - A reviewer approving a harmful change
-- Incorrect runtime authorization
 - Prompt injection
 - Tool-output poisoning
 - Credential theft
 - Missing or altered audit records
 - A server returning one catalogue during review and another at runtime
+- Concurrency issues in production stores (the lab models use in-memory, single-threaded state)
 
-Use defense in depth: protected baselines, signed build artefacts, runtime authorization, gateway controls, downstream business validation, logging and behavioural evaluation.
+Use defense in depth: protected baselines, signed build artefacts, runtime authorization, gateway controls, downstream business validation, durable idempotency stores, logging and behavioural evaluation.
 
 ## Operational recommendations
 
@@ -547,68 +596,19 @@ For enterprise use, store the following beside an approved catalogue:
 
 This repository does not prescribe a storage system. A version-controlled repository, approved artefact store or governance registry can work if access and change control are appropriate.
 
-## Troubleshooting
-
-### `file not found`
-
-Confirm the path is relative to the current directory or use an absolute path.
-
-```bash
-pwd
-ls fixtures
-```
-
-### `invalid JSON`
-
-Validate the file with Python:
-
-```bash
-python -m json.tool catalogue.json
-```
-
-### `duplicate tool name`
-
-Every catalogue entry needs a unique `name`. Remove the duplicate or determine whether two implementations were incorrectly published under the same identity.
-
-### Drift reported only because order changed
-
-The report sets `order_changed` independently. Review whether order is operationally relevant in your system. Do not automatically infer a behavioural or caching impact.
-
-### CI returns exit code 1
-
-That is expected when `--fail-on-drift` is supplied and drift is found. Review the generated report and decide whether to approve the change.
-
-### CI returns exit code 2
-
-The input was invalid or an execution error occurred. Check file paths and JSON validity first.
-
 ## Roadmap
 
-Potential future experiments include:
+Potential future work includes:
 
-### v0.2: Schema-impact classification
+### MCP Catalogue Diff
 
-- Identify added and removed required properties
-- Detect constraint widening and narrowing
-- Classify likely breaking versus non-breaking changes
-
-### v0.3: Behaviour regression fixtures
-
-- Define tool-selection test cases
-- Assert expected tool names and arguments
-- Include cases where the correct outcome is no action
-- Run repeated trials for stochastic agents
-
-### v0.4: MCP endpoint adapter
-
-- Export a tool catalogue through a separately configured client
-- Keep credentials outside the comparison package
-- Support scheduled comparisons
+- **Schema-impact classification:** identify added and removed required properties, detect constraint widening and narrowing, and classify likely breaking versus non-breaking changes.
+- **Behaviour regression fixtures:** define tool-selection test cases, assert expected tool names and arguments, include cases where the correct outcome is no action, and run repeated trials for stochastic agents.
+- **MCP endpoint adapter:** export a tool catalogue through a separately configured client, keep credentials outside the comparison package, and support scheduled comparisons.
 
 ### Future lab modules
 
 - Caller identity versus backend identity tests
-- Approval-bound action tests
 - No-state-change regression tests
 - Policy and tool-catalogue version stamping
 - Model replacement manifests
@@ -624,7 +624,8 @@ Contributions are welcome when they are focused, reproducible and safe to share.
 Good contributions include:
 
 - A sanitized fixture reproducing an edge case
-- A failing unit test with expected behaviour
+- A failing test with expected behaviour
+- A new governance scenario with a clear expected outcome
 - Better input validation
 - Clearer report output
 - Security and privacy improvements
@@ -632,19 +633,13 @@ Good contributions include:
 
 Before opening a pull request:
 
-1. Read [CONTRIBUTING.md](CONTRIBUTING.md).
-2. Use synthetic data.
-3. Run the complete test suite.
-4. Explain the expected and actual behaviour.
-5. Keep the change focused.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md).
+- Use synthetic data.
+- Run the complete test suite.
+- Explain the expected and actual behaviour.
+- Keep the change focused.
 
-Suggested first contributions:
-
-- Add a nested-schema change fixture.
-- Add a removed-required-parameter fixture.
-- Improve reporting for removed schema properties.
-- Add tests for empty catalogues.
-- Propose a safe report-redaction option.
+Test cases suggested in public discussion are credited in the relevant experiment README.
 
 ## Responsible disclosure
 
@@ -654,11 +649,11 @@ Do not open a public issue containing credentials, private catalogues or a vulne
 
 This repository follows five principles:
 
-1. **Detect before interpreting.** Report what changed before claiming impact.
-2. **Keep evidence reproducible.** The same inputs should produce the same report.
-3. **Separate configuration from behaviour.** Catalogue drift and agent behaviour are different tests.
-4. **Fail explicitly.** Invalid inputs and detected drift have distinct exit codes.
-5. **Protect source data.** Public examples must remain synthetic.
+- **Detect before interpreting.** Report what changed before claiming impact.
+- **Keep evidence reproducible.** The same inputs should produce the same result.
+- **Separate configuration, behaviour and authority.** Catalogue drift, agent behaviour and transaction authority are different tests.
+- **Fail explicitly.** Invalid inputs, detected drift and refused actions have distinct outcomes.
+- **Protect source data.** Public examples must remain synthetic.
 
 ## Author
 
