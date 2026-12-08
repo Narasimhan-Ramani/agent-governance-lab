@@ -1,0 +1,223 @@
+"""Tests for event_dedupe.durable.
+
+Each test uses a fresh SQLite file under pytest's tmp_path.
+"""
+
+from __future__ import annotations
+
+import threading
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from event_dedupe.durable import (
+    ALREADY_PAID,
+    AMOUNT_MISMATCH,
+    DUPLICATE_EVENT,
+    DUPLICATE_PAYMENT,
+    FAILED,
+    IN_FLIGHT,
+    INVALID_EVENT,
+    OUTCOME_UNKNOWN,
+    PAID,
+    PAID_STATE,
+    PAYMENT_FAILED,
+    RECONCILED_PAID,
+    UNKNOWN,
+    UNKNOWN_INVOICE,
+    DurablePaymentHandler,
+    DurableStore,
+    IdempotentGateway,
+    Invoice,
+    SystemOfRecord,
+    payment_key_for,
+)
+
+SUPPLIER = "SUP-1"
+INVOICE = "INV-100"
+KEY = payment_key_for(SUPPLIER, INVOICE, "settle")
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def advance(self, delta: timedelta) -> None:
+        self.now += delta
+
+
+def make_event(event_id: str, invoice_id: str = INVOICE, amount: float = 250.0,
+               supplier_id: str = SUPPLIER) -> dict:
+    return {
+        "id": event_id,
+        "source": "/erp/invoices",
+        "data": {"invoice_id": invoice_id, "supplier_id": supplier_id, "amount": amount},
+    }
+
+
+@pytest.fixture
+def db(tmp_path):
+    return tmp_path / "payments.db"
+
+
+@pytest.fixture
+def clock():
+    return FakeClock()
+
+
+@pytest.fixture
+def record():
+    return SystemOfRecord([Invoice(INVOICE, SUPPLIER, 250.0)])
+
+
+@pytest.fixture
+def gateway():
+    return IdempotentGateway()
+
+
+@pytest.fixture
+def store(db, clock):
+    s = DurableStore(db, clock)
+    yield s
+    s.close()
+
+
+@pytest.fixture
+def handler(store, record, gateway):
+    return DurablePaymentHandler(store, record, gateway)
+
+
+# --- basics ----------------------------------------------------------------
+
+
+def test_single_event_pays_once(handler, gateway, store):
+    assert handler.handle(make_event("e1")) == PAID
+    assert len(gateway.charges) == 1
+    assert store.status(KEY) == PAID_STATE
+
+
+def test_invalid_and_unknown_and_mismatch(handler, gateway):
+    assert handler.handle({"id": "e0", "data": {}}) == INVALID_EVENT
+    assert handler.handle(make_event("e1", invoice_id="NOPE")) == UNKNOWN_INVOICE
+    assert handler.handle(make_event("e2", amount=999.0)) == AMOUNT_MISMATCH
+    assert gateway.charges == []
+
+
+def test_already_paid_in_record(store, gateway):
+    rec = SystemOfRecord([Invoice(INVOICE, SUPPLIER, 250.0, status="paid")])
+    h = DurablePaymentHandler(store, rec, gateway)
+    assert h.handle(make_event("e1")) == ALREADY_PAID
+    assert gateway.charges == []
+
+
+# --- redelivery and re-publish -----------------------------------------------
+
+
+def test_same_event_redelivered_after_25_hours(handler, gateway, clock):
+    assert handler.handle(make_event("e1")) == PAID
+    clock.advance(timedelta(hours=25))  # past Event Grid's 24h retry window
+    assert handler.handle(make_event("e1")) == DUPLICATE_EVENT
+    assert len(gateway.charges) == 1
+
+
+def test_same_invoice_new_event_id_is_rejected(handler, gateway, store):
+    assert handler.handle(make_event("e1")) == PAID
+    assert handler.handle(make_event("e2")) == DUPLICATE_PAYMENT
+    assert len(gateway.charges) == 1
+    reasons = [r["reason"] for r in store.rejections()]
+    assert DUPLICATE_PAYMENT in reasons
+
+
+def test_claims_survive_restart(db, clock, record, gateway):
+    first = DurableStore(db, clock)
+    assert DurablePaymentHandler(first, record, gateway).handle(make_event("e1")) == PAID
+    first.close()
+
+    restarted = DurableStore(db, clock)  # new process, same durable file
+    try:
+        h = DurablePaymentHandler(restarted, record, gateway)
+        assert h.handle(make_event("e1")) == DUPLICATE_EVENT
+        assert h.handle(make_event("e2")) == DUPLICATE_PAYMENT
+    finally:
+        restarted.close()
+    assert len(gateway.charges) == 1
+
+
+# --- failures ----------------------------------------------------------------
+
+
+def test_decline_then_retry_pays_once(handler, gateway, store):
+    gateway.next_failures = ["decline"]
+    assert handler.handle(make_event("e1")) == PAYMENT_FAILED
+    assert store.status(KEY) == FAILED
+    assert gateway.charges == []
+
+    assert handler.handle(make_event("e1")) == PAID  # redelivery retries
+    assert len(gateway.charges) == 1
+    assert store.attempts(KEY) == 2
+
+
+def test_timeout_after_charge_reconciles_without_second_charge(handler, gateway, store):
+    gateway.next_failures = ["timeout_after"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    assert store.status(KEY) == UNKNOWN
+    assert len(gateway.charges) == 1  # money moved, handler did not know
+
+    assert handler.handle(make_event("e1")) == RECONCILED_PAID
+    assert store.status(KEY) == PAID_STATE
+    assert len(gateway.charges) == 1
+
+
+def test_timeout_before_charge_retries_and_pays(handler, gateway, store):
+    gateway.next_failures = ["timeout_before"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    assert gateway.charges == []
+
+    assert handler.handle(make_event("e1")) == PAID
+    assert len(gateway.charges) == 1
+    assert store.status(KEY) == PAID_STATE
+
+
+# --- concurrency and last line -------------------------------------------------
+
+
+def test_two_handlers_racing_pay_once(db, clock, record, gateway):
+    barrier = threading.Barrier(2)
+    results = []
+
+    def run(event_id: str) -> None:
+        s = DurableStore(db, clock)
+        try:
+            h = DurablePaymentHandler(s, record, gateway)
+            barrier.wait()
+            results.append(h.handle(make_event(event_id)))
+        finally:
+            s.close()
+
+    threads = [threading.Thread(target=run, args=(eid,)) for eid in ("e1", "e2")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(gateway.charges) == 1
+    assert sorted(results) in (sorted([PAID, DUPLICATE_PAYMENT]), sorted([PAID, IN_FLIGHT]))
+
+
+def test_gateway_is_last_line_when_store_is_bypassed(gateway):
+    first = gateway.pay(KEY, INVOICE, 250.0)
+    second = gateway.pay(KEY, INVOICE, 250.0)  # caller skipped the store
+    assert first is second
+    assert len(gateway.charges) == 1
+
+
+def test_rejected_duplicates_are_logged_with_reason(handler, store):
+    handler.handle(make_event("e1"))
+    handler.handle(make_event("e1"))
+    handler.handle(make_event("e2"))
+    reasons = [r["reason"] for r in store.rejections()]
+    assert reasons == [DUPLICATE_EVENT, DUPLICATE_PAYMENT]
+    assert all(r["rejected_at"] for r in store.rejections())
