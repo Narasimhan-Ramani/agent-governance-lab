@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -105,12 +106,51 @@ class DurableStore:
     to model several handlers sharing one durable store.
     """
 
-    def __init__(self, path: Union[str, Path], clock: Clock = utc_now) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path],
+        clock: Clock = utc_now,
+        *,
+        busy_timeout: float = 10.0,
+        init_timeout: float = 10.0,
+    ) -> None:
+        """Open (and if needed create) the store.
+
+        busy_timeout: seconds SQLite waits for a lock on ordinary statements.
+        init_timeout: seconds to keep retrying first-time setup. Switching the
+            file to WAL and creating the tables need locks that can be refused
+            at once ("database is locked") when another connection is opening
+            the same new file, so setup is retried instead of failing.
+        """
         self._clock = clock
         # isolation_level=None: we control transactions explicitly.
-        self._conn = sqlite3.connect(str(path), timeout=10, isolation_level=None)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.executescript(_SCHEMA)
+        self._conn = sqlite3.connect(str(path), timeout=busy_timeout, isolation_level=None)
+        try:
+            self._initialise(init_timeout)
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _initialise(self, init_timeout: float) -> None:
+        """Switch to WAL and create the tables, retrying while the file is locked.
+
+        Every step is idempotent (CREATE ... IF NOT EXISTS), so retrying is safe.
+        """
+        deadline = time.monotonic() + init_timeout
+        delay = 0.01
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                self._conn.executescript(_SCHEMA)
+                return
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2, 0.25)
 
     def close(self) -> None:
         self._conn.close()

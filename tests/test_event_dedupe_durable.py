@@ -5,7 +5,9 @@ Each test uses a fresh SQLite file under pytest's tmp_path.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -185,26 +187,82 @@ def test_timeout_before_charge_retries_and_pays(handler, gateway, store):
 
 
 def test_two_handlers_racing_pay_once(db, clock, record, gateway):
-    barrier = threading.Barrier(2)
-    results = []
+    # Create the schema and switch the file to WAL before any thread starts,
+    # so the race below is about the payment claim, not about first-time setup.
+    DurableStore(db, clock).close()
+
+    # Every wait has a timeout, and a failing thread aborts the barrier, so a
+    # problem in one thread shows up as a failed test instead of a frozen run.
+    barrier = threading.Barrier(2, timeout=10)
+    results: list = []
+    errors: list = []
 
     def run(event_id: str) -> None:
-        s = DurableStore(db, clock)
+        s = None
         try:
+            s = DurableStore(db, clock)  # one connection per thread
             h = DurablePaymentHandler(s, record, gateway)
             barrier.wait()
             results.append(h.handle(make_event(event_id)))
+        except BaseException as exc:  # noqa: BLE001 - report anything, never hang
+            errors.append(f"{event_id}: {exc!r}")
+            barrier.abort()
         finally:
-            s.close()
+            if s is not None:
+                s.close()
 
-    threads = [threading.Thread(target=run, args=(eid,)) for eid in ("e1", "e2")]
+    threads = [threading.Thread(target=run, args=(eid,), daemon=True) for eid in ("e1", "e2")]
     for t in threads:
         t.start()
     for t in threads:
-        t.join()
+        t.join(timeout=30)
 
+    assert not any(t.is_alive() for t in threads), "a handler thread is stuck"
+    assert errors == [], f"a handler thread failed: {errors}"
     assert len(gateway.charges) == 1
     assert sorted(results) in (sorted([PAID, DUPLICATE_PAYMENT]), sorted([PAID, IN_FLIGHT]))
+
+
+def _hold_exclusive_lock(db, seconds: float) -> threading.Thread:
+    """Hold an exclusive lock on the database file for a while, in a helper thread."""
+    locked = threading.Event()
+
+    def hold() -> None:
+        conn = sqlite3.connect(str(db), isolation_level=None)
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS holder (x)")
+            conn.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            time.sleep(seconds)
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    thread = threading.Thread(target=hold, daemon=True)
+    thread.start()
+    assert locked.wait(5), "helper thread never took the lock"
+    return thread
+
+
+def test_store_creation_waits_out_a_locked_database(db, clock):
+    # While another connection holds the file, first-time setup is refused at once
+    # ("database is locked"). The store must retry until the lock is released.
+    holder = _hold_exclusive_lock(db, seconds=0.4)
+    store = DurableStore(db, clock, busy_timeout=0.05, init_timeout=10)
+    try:
+        assert store.claim_event("event:/s:e1") is True
+    finally:
+        store.close()
+        holder.join(timeout=5)
+
+
+def test_store_creation_gives_up_with_a_clear_error(db, clock):
+    holder = _hold_exclusive_lock(db, seconds=1.5)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            DurableStore(db, clock, busy_timeout=0.05, init_timeout=0.3)
+    finally:
+        holder.join(timeout=5)
 
 
 def test_gateway_is_last_line_when_store_is_bypassed(gateway):
