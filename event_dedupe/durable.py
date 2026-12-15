@@ -20,6 +20,12 @@ What this module models:
    even a caller that skips the store cannot charge the same key twice.
 5. A log of rejected duplicates with a reason, so blocked repeats leave
    evidence instead of being silently dropped.
+6. A sweep for stale unknowns. An unknown payment used to resolve only when
+   the event was redelivered. ``DurablePaymentHandler.sweep`` re-checks every
+   unknown older than a threshold against the gateway: if the gateway has the
+   charge it is marked paid, and if the gateway has no record it is escalated
+   once, to a named person, through a callback and an ``escalations`` table.
+   The sweep never marks an unknown payment failed and never charges.
 
 It is still a lab model. SQLite stands in for a real durable store; the
 gateway and system of record are fakes so tests can count charges.
@@ -31,7 +37,7 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Union
 
@@ -60,6 +66,10 @@ UNKNOWN_INVOICE = "unknown_invoice"
 ALREADY_PAID = "already_paid"
 AMOUNT_MISMATCH = "amount_mismatch"
 INVALID_EVENT = "invalid_event"
+
+# Reasons written by the sweep.
+SWEPT_PAID = "reconciled_by_sweep"
+ESCALATED_UNKNOWN = "unknown_past_threshold"
 
 
 class GatewayDeclined(Exception):
@@ -95,6 +105,11 @@ CREATE TABLE IF NOT EXISTS rejected_duplicates (
     reason      TEXT NOT NULL,
     event_id    TEXT,
     rejected_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS escalations (
+    payment_key  TEXT PRIMARY KEY,
+    reason       TEXT NOT NULL,
+    escalated_at TEXT NOT NULL
 );
 """
 
@@ -210,6 +225,51 @@ class DurableStore:
         ).fetchone()
         return row[0] if row else 0
 
+    # -- unknown payments and escalation -------------------------------------
+
+    def unknown_payments(self) -> List[Dict[str, object]]:
+        """Every payment currently in the unknown state, oldest first."""
+        rows = self._conn.execute(
+            "SELECT payment_key, supplier_id, invoice_id, amount, attempts, updated_at "
+            "FROM payments WHERE status = ? ORDER BY updated_at, payment_key",
+            (UNKNOWN,),
+        ).fetchall()
+        return [
+            {
+                "payment_key": r[0],
+                "supplier_id": r[1],
+                "invoice_id": r[2],
+                "amount": r[3],
+                "attempts": r[4],
+                "updated_at": r[5],
+            }
+            for r in rows
+        ]
+
+    def stale_unknowns(self, older_than: timedelta) -> List[Dict[str, object]]:
+        """Unknown payments whose last status change is at least ``older_than`` ago."""
+        cutoff = self._clock() - older_than
+        return [
+            row
+            for row in self.unknown_payments()
+            if datetime.fromisoformat(str(row["updated_at"])) <= cutoff
+        ]
+
+    def escalate(self, payment_key: str, reason: str) -> bool:
+        """Atomic: True only the first time this payment is escalated."""
+        cur = self._conn.execute(
+            "INSERT INTO escalations (payment_key, reason, escalated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(payment_key) DO NOTHING",
+            (payment_key, reason, self._now()),
+        )
+        return cur.rowcount == 1
+
+    def escalations(self) -> List[Dict[str, str]]:
+        rows = self._conn.execute(
+            "SELECT payment_key, reason, escalated_at FROM escalations ORDER BY escalated_at, payment_key"
+        ).fetchall()
+        return [{"payment_key": r[0], "reason": r[1], "escalated_at": r[2]} for r in rows]
+
     # -- audit log ----------------------------------------------------------
 
     def log_rejection(self, key: str, reason: str, event_id: Optional[str]) -> None:
@@ -310,6 +370,16 @@ def payment_key_for(supplier_id: str, invoice_id: str, intent: str) -> str:
     return f"payment:{supplier_id}:{invoice_id}:{intent}"
 
 
+@dataclass
+class SweepResult:
+    """What one sweep did. Every field is a list of payment keys."""
+
+    reconciled: List[str] = field(default_factory=list)  # gateway had the charge, now paid
+    escalated: List[str] = field(default_factory=list)  # newly escalated this sweep
+    already_escalated: List[str] = field(default_factory=list)  # still unknown, escalated earlier
+    not_stale: List[str] = field(default_factory=list)  # unknown, but not old enough yet
+
+
 class DurablePaymentHandler:
     """Pays an invoice once, across redeliveries, re-publishes and restarts.
 
@@ -323,6 +393,8 @@ class DurablePaymentHandler:
          failed  -> known nothing was charged, retry
          unknown -> ask the gateway first; only charge if it has no record
     4. Call the gateway with the payment key as the idempotency key.
+
+    ``sweep`` handles unknown payments that no redelivery has come back for.
     """
 
     def __init__(
@@ -388,6 +460,48 @@ class DurablePaymentHandler:
                 return self._lost_race(key, event_key, event_id)
 
         return self._pay(key, invoice, event_key)
+
+    def sweep(
+        self,
+        older_than: timedelta = timedelta(minutes=30),
+        on_escalate: Optional[Callable[[str], None]] = None,
+    ) -> SweepResult:
+        """Resolve or escalate unknown payments that nothing has come back for.
+
+        For each unknown payment older than ``older_than``:
+        - the gateway has a charge for its key: mark it paid (reason
+          ``reconciled_by_sweep`` in the log). No charge is made.
+        - the gateway has no record: leave it unknown and escalate it once.
+          It is not marked failed, because "no record yet" is not proof that
+          nothing was charged, and a later redelivery can still resolve it.
+
+        The escalation is written to the ``escalations`` table first, then
+        ``on_escalate(payment_key)`` is called. The table is the source of
+        truth; the callback is a notification and can fail without losing the
+        escalation. Unknown payments younger than ``older_than`` are left alone.
+        """
+        result = SweepResult()
+        stale_keys = {str(r["payment_key"]) for r in self._store.stale_unknowns(older_than)}
+        escalated_before = {e["payment_key"] for e in self._store.escalations()}
+
+        for row in self._store.unknown_payments():
+            key = str(row["payment_key"])
+            if key not in stale_keys:
+                result.not_stale.append(key)
+                continue
+            if self._gateway.lookup(key) is not None:
+                if self._store.transition(key, UNKNOWN, PAID_STATE):
+                    self._store.log_rejection(key, SWEPT_PAID, None)
+                    result.reconciled.append(key)
+                continue  # lost the race to a handler: nothing more to do
+            if key in escalated_before:
+                result.already_escalated.append(key)
+                continue
+            if self._store.escalate(key, ESCALATED_UNKNOWN):
+                result.escalated.append(key)
+                if on_escalate is not None:
+                    on_escalate(key)
+        return result
 
     def _pay(self, key: str, invoice: Invoice, event_key: str) -> str:
         try:

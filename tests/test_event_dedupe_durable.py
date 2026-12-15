@@ -25,6 +25,7 @@ from event_dedupe.durable import (
     PAID_STATE,
     PAYMENT_FAILED,
     RECONCILED_PAID,
+    SWEPT_PAID,
     UNKNOWN,
     UNKNOWN_INVOICE,
     DurablePaymentHandler,
@@ -181,6 +182,87 @@ def test_timeout_before_charge_retries_and_pays(handler, gateway, store):
     assert handler.handle(make_event("e1")) == PAID
     assert len(gateway.charges) == 1
     assert store.status(KEY) == PAID_STATE
+
+
+# --- stale unknowns: sweep and escalation --------------------------------------
+
+
+def test_stale_unknowns_only_after_threshold(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_before"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+
+    assert store.stale_unknowns(timedelta(minutes=30)) == []  # just became unknown
+    clock.advance(timedelta(minutes=29))
+    assert store.stale_unknowns(timedelta(minutes=30)) == []  # not old enough yet
+    clock.advance(timedelta(minutes=2))
+    stale = store.stale_unknowns(timedelta(minutes=30))
+    assert [r["payment_key"] for r in stale] == [KEY]
+
+
+def test_sweep_reconciles_when_gateway_has_the_charge(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_after"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=31))
+
+    result = handler.sweep()
+
+    assert result.reconciled == [KEY]
+    assert result.escalated == []
+    assert store.status(KEY) == PAID_STATE
+    assert len(gateway.charges) == 1  # the sweep never charges
+    assert SWEPT_PAID in [r["reason"] for r in store.rejections()]
+
+
+def test_sweep_escalates_once_when_gateway_has_no_record(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_before"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=31))
+    notified: list = []
+
+    first = handler.sweep(on_escalate=notified.append)
+    assert first.escalated == [KEY]
+    assert notified == [KEY]
+    assert store.status(KEY) == UNKNOWN  # not marked failed: no record is not proof
+    assert gateway.charges == []
+
+    second = handler.sweep(on_escalate=notified.append)
+    assert second.escalated == []
+    assert second.already_escalated == [KEY]
+    assert notified == [KEY]  # escalated exactly once
+    assert [e["payment_key"] for e in store.escalations()] == [KEY]
+
+
+def test_sweep_leaves_fresh_unknowns_alone(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_after"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=5))
+
+    result = handler.sweep()
+
+    assert result.not_stale == [KEY]
+    assert result.reconciled == [] and result.escalated == []
+    assert store.status(KEY) == UNKNOWN
+
+
+def test_redelivery_after_sweep_is_a_duplicate_not_a_second_charge(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_after"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=31))
+    assert handler.sweep().reconciled == [KEY]
+
+    assert handler.handle(make_event("e1")) == DUPLICATE_PAYMENT
+    assert len(gateway.charges) == 1
+
+
+def test_escalated_unknown_still_resolves_on_redelivery(handler, gateway, store, clock):
+    gateway.next_failures = ["timeout_before"]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=31))
+    assert handler.sweep().escalated == [KEY]
+
+    assert handler.handle(make_event("e1")) == PAID  # redelivery retries and pays
+    assert store.status(KEY) == PAID_STATE
+    assert len(gateway.charges) == 1
 
 
 # --- concurrency and last line -------------------------------------------------

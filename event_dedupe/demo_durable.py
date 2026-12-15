@@ -5,7 +5,8 @@
 
 It replays the situations from the README against a real SQLite file and a
 fake payment gateway, prints what the handler decided at each step, and
-checks at the end that the gateway charged each invoice exactly once.
+checks at the end that the gateway charged each invoice exactly once and
+that the one payment nobody could resolve was escalated.
 
 Lab model only: SQLite and fakes on one machine, no Azure, no real gateway.
 """
@@ -58,6 +59,8 @@ def run(db_path: Path) -> int:
             Invoice("INV-100", "SUP-1", 250.0),
             Invoice("INV-200", "SUP-1", 400.0),
             Invoice("INV-300", "SUP-1", 75.0),
+            Invoice("INV-400", "SUP-1", 120.0),
+            Invoice("INV-500", "SUP-1", 60.0),
         ]
     )
     gateway = IdempotentGateway()
@@ -103,24 +106,58 @@ def run(db_path: Path) -> int:
 
     show("INV-300, event e4 redelivered: safe to retry", handler.handle(make_event("e4", "INV-300", 75.0)))
 
+    print("\nTwo timeouts that nobody redelivers")
+    gateway.next_failures = ["timeout_after"]
+    show(
+        "INV-400, event e5: gateway charges, then times out",
+        handler.handle(make_event("e5", "INV-400", 120.0)),
+    )
+    gateway.next_failures = ["timeout_before"]
+    show(
+        "INV-500, event e6: gateway times out before charging",
+        handler.handle(make_event("e6", "INV-500", 60.0)),
+    )
+
+    clock.advance(minutes=31)
+    notified: List[str] = []
+    result = handler.sweep(on_escalate=notified.append)
+    print("\nSweep, 31 minutes later (threshold 30 minutes)")
+    print(f"   reconciled by asking the gateway: {result.reconciled or 'none'}")
+    print(f"   escalated to a named person:      {result.escalated or 'none'}")
+
+    again = handler.sweep(on_escalate=notified.append)
+    print("Sweep again, straight after")
+    print(f"   escalated: {again.escalated or 'none'}   already escalated: {again.already_escalated or 'none'}")
+
     print("\nPayments table")
-    for invoice_id in ("INV-100", "INV-200", "INV-300"):
+    for invoice_id in ("INV-100", "INV-200", "INV-300", "INV-400", "INV-500"):
         key = payment_key_for("SUP-1", invoice_id, "settle")
         print(f"   {key:<34} status={store.status(key):<8} attempts={store.attempts(key)}")
 
     print("\nRejected-duplicate log (the audit trail)")
     for row in store.rejections():
-        print(f"   {row['reason']:<18} event={row['event_id']:<3} key={row['key']}")
+        event = row["event_id"] or "-"
+        print(f"   {row['reason']:<20} event={event:<3} key={row['key']}")
+
+    print("\nEscalations")
+    for row in store.escalations():
+        print(f"   {row['reason']:<22} key={row['payment_key']}")
 
     charged: List[Optional[str]] = [c.invoice_id for c in gateway.charges]
+    escalated_keys = [e["payment_key"] for e in store.escalations()]
     store.close()
 
-    expected = ["INV-100", "INV-200", "INV-300"]
+    expected_charged = ["INV-100", "INV-200", "INV-300", "INV-400"]
+    expected_escalated = [payment_key_for("SUP-1", "INV-500", "settle")]
     print(f"\nGateway charged: {charged}")
-    if sorted(c for c in charged if c) == expected:
-        print("OK: three invoices, three charges, nothing paid twice.")
+    if (
+        sorted(c for c in charged if c) == expected_charged
+        and escalated_keys == expected_escalated
+        and notified == expected_escalated
+    ):
+        print("OK: four invoices charged once each, and the one unresolved timeout was escalated once.")
         return 0
-    print("FAIL: an invoice was paid twice or not at all.")
+    print("FAIL: an invoice was paid twice, or the unresolved timeout was not escalated exactly once.")
     return 1
 
 
