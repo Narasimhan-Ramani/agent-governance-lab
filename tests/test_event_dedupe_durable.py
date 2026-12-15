@@ -5,9 +5,12 @@ Each test uses a fresh SQLite file under pytest's tmp_path.
 
 from __future__ import annotations
 
+import http.server
+import json
 import sqlite3
 import threading
 import time
+import urllib.error
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -20,10 +23,15 @@ from event_dedupe.durable import (
     FAILED,
     IN_FLIGHT,
     INVALID_EVENT,
+    NOTIFY_FAILED,
+    NOTIFY_PENDING,
+    NOTIFY_SENT,
+    NOTIFY_SKIPPED,
     OUTCOME_UNKNOWN,
     PAID,
     PAID_STATE,
     PAYMENT_FAILED,
+    PENDING,
     RECONCILED_PAID,
     SWEPT_PAID,
     UNKNOWN,
@@ -32,7 +40,10 @@ from event_dedupe.durable import (
     DurableStore,
     IdempotentGateway,
     Invoice,
+    SweepRunner,
     SystemOfRecord,
+    WebhookNotifier,
+    deliver_notifications,
     payment_key_for,
 )
 
@@ -91,6 +102,13 @@ def store(db, clock):
 @pytest.fixture
 def handler(store, record, gateway):
     return DurablePaymentHandler(store, record, gateway)
+
+
+def make_stale_unknown(handler, gateway, clock, mode="timeout_before"):
+    """Leave one payment unknown and old enough for the default sweep."""
+    gateway.next_failures = [mode]
+    assert handler.handle(make_event("e1")) == OUTCOME_UNKNOWN
+    clock.advance(timedelta(minutes=31))
 
 
 # --- basics ----------------------------------------------------------------
@@ -263,6 +281,319 @@ def test_escalated_unknown_still_resolves_on_redelivery(handler, gateway, store,
     assert handler.handle(make_event("e1")) == PAID  # redelivery retries and pays
     assert store.status(KEY) == PAID_STATE
     assert len(gateway.charges) == 1
+
+
+# --- the log is append-only ------------------------------------------------------
+
+# Columns we try to change, per guarded table.
+_GUARDED = {
+    "rejected_duplicates": "reason",
+    "escalations": "reason",
+    "resolutions": "resolution",
+}
+
+
+def _fill_log_tables(store):
+    """Put one row in each append-only table, using the store's own methods."""
+    store.log_rejection("k1", DUPLICATE_EVENT, "e1")
+    store.escalate("p1", "unknown_past_threshold")
+    store.claim_payment("p2", SUPPLIER, "INV-2", "settle", 1.0, "e9")
+    store.transition("p2", PENDING, UNKNOWN)
+    assert store.resolve_unknown("p2", PAID_STATE, "ops", "bank statement shows the debit")
+
+
+def test_log_tables_refuse_update_and_delete(store, db, clock):
+    _fill_log_tables(store)
+    before = (len(store.rejections()), len(store.escalations()), len(store.resolutions()))
+    raw = sqlite3.connect(str(db), isolation_level=None)
+    try:
+        for table, column in _GUARDED.items():
+            with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+                raw.execute(f"UPDATE {table} SET {column} = 'tampered'")
+            with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+                raw.execute(f"DELETE FROM {table}")
+    finally:
+        raw.close()
+    after = (len(store.rejections()), len(store.escalations()), len(store.resolutions()))
+    assert after == before
+    assert store.rejections()[0]["reason"] == DUPLICATE_EVENT
+
+
+def test_append_only_guard_is_not_security(store, db):
+    # Whoever owns the file can drop the trigger. The guard stops mistakes and
+    # casual edits; real append-only needs database permissions or write-once storage.
+    store.log_rejection("k1", DUPLICATE_EVENT, "e1")
+    raw = sqlite3.connect(str(db), isolation_level=None)
+    try:
+        raw.execute("DROP TRIGGER rejected_duplicates_no_delete")
+        raw.execute("DELETE FROM rejected_duplicates")
+    finally:
+        raw.close()
+    assert store.rejections() == []
+
+
+# --- the winning event is recorded -------------------------------------------------
+
+
+def test_payment_records_the_event_that_won_the_claim(handler, store):
+    assert handler.handle(make_event("e1")) == PAID
+    assert store.claimed_by(KEY) == "e1"
+    assert store.payment_details(KEY)["claimed_by_event_id"] == "e1"
+
+
+def test_rejections_name_the_winning_event(handler, store):
+    assert handler.handle(make_event("e1")) == PAID
+    assert handler.handle(make_event("e2")) == DUPLICATE_PAYMENT
+
+    row = store.rejections()[-1]
+    assert row["reason"] == DUPLICATE_PAYMENT
+    assert row["event_id"] == "e2"  # the event that was turned away
+    assert row["winning_event_id"] == "e1"  # the event that won the claim
+
+
+def test_retry_by_another_event_keeps_the_original_winner(handler, gateway, store):
+    gateway.next_failures = ["decline"]
+    assert handler.handle(make_event("e1")) == PAYMENT_FAILED
+    assert handler.handle(make_event("e2")) == PAID  # a different event retries and pays
+
+    assert store.status(KEY) == PAID_STATE
+    assert store.claimed_by(KEY) == "e1"  # the claim was won once, by e1
+
+
+def test_old_database_is_migrated_in_place(db, clock):
+    # A database created before the winner columns, escalations, resolutions
+    # and notifications existed, with a row in it.
+    old = sqlite3.connect(str(db), isolation_level=None)
+    old.executescript(
+        """
+        CREATE TABLE seen_events (event_key TEXT PRIMARY KEY, first_seen TEXT NOT NULL);
+        CREATE TABLE payments (
+            payment_key TEXT PRIMARY KEY, supplier_id TEXT NOT NULL, invoice_id TEXT NOT NULL,
+            intent TEXT NOT NULL, amount REAL NOT NULL, status TEXT NOT NULL,
+            attempts INTEGER NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE rejected_duplicates (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, reason TEXT NOT NULL,
+            event_id TEXT, rejected_at TEXT NOT NULL
+        );
+        """
+    )
+    old.execute(
+        "INSERT INTO payments VALUES ('p-old', 'S', 'I', 'settle', 5.0, 'paid', 1, '2026-12-01T00:00:00+00:00')"
+    )
+    old.execute(
+        "INSERT INTO rejected_duplicates (key, reason, event_id, rejected_at) "
+        "VALUES ('k-old', 'duplicate_event', 'e0', '2026-12-01T00:00:00+00:00')"
+    )
+    old.close()
+
+    store = DurableStore(db, clock)
+    try:
+        assert store.status("p-old") == PAID_STATE  # the old row survived
+        assert store.claimed_by("p-old") is None  # and has no recorded winner
+        old_row = store.rejections()[0]
+        assert old_row["key"] == "k-old" and old_row["winning_event_id"] is None
+        assert store.notifications() == [] and store.resolutions() == []  # new tables exist
+        raw = sqlite3.connect(str(db), isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+                raw.execute("DELETE FROM rejected_duplicates")  # the guard was added too
+        finally:
+            raw.close()
+        # Opening it a second time must not fail on the already-added columns.
+        DurableStore(db, clock).close()
+    finally:
+        store.close()
+
+
+# --- manual resolution ---------------------------------------------------------
+
+
+def test_resolve_unknown_as_paid(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    assert handler.sweep().escalated == [KEY]
+
+    assert handler.resolve_unknown(KEY, PAID_STATE, "a.finance", "bank statement shows the debit")
+
+    assert store.status(KEY) == PAID_STATE
+    assert gateway.charges == []  # a decision was recorded; nothing was charged
+    (row,) = store.resolutions()
+    assert row["resolution"] == PAID_STATE and row["resolved_by"] == "a.finance"
+    assert "bank statement" in row["evidence"]
+    assert handler.sweep().escalated == []  # no longer unknown, so the sweep leaves it
+
+
+def test_resolve_unknown_as_failed_then_redelivery_pays_once(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    assert handler.resolve_unknown(KEY, FAILED, "a.finance", "bank shows no debit for this invoice")
+    assert store.status(KEY) == FAILED
+
+    assert handler.handle(make_event("e1")) == PAID  # redelivery retries
+    assert len(gateway.charges) == 1
+    assert store.status(KEY) == PAID_STATE
+
+
+def test_resolution_needs_a_named_person_and_evidence(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    with pytest.raises(ValueError):
+        handler.resolve_unknown(KEY, "maybe", "a.finance", "x")  # not paid or failed
+    with pytest.raises(ValueError):
+        handler.resolve_unknown(KEY, PAID_STATE, "   ", "x")  # nobody named
+    with pytest.raises(ValueError):
+        handler.resolve_unknown(KEY, PAID_STATE, "a.finance", "")  # no evidence
+    assert store.status(KEY) == UNKNOWN and store.resolutions() == []
+
+
+def test_only_an_unknown_payment_can_be_resolved_and_only_once(handler, gateway, store, clock):
+    assert handler.handle(make_event("e1")) == PAID  # paid, never unknown
+    assert handler.resolve_unknown(KEY, FAILED, "a.finance", "x") is False
+    assert store.status(KEY) == PAID_STATE and store.resolutions() == []
+
+    # A second payment: resolved once, and a second attempt changes nothing.
+    gateway2 = IdempotentGateway()
+    record2 = SystemOfRecord([Invoice("INV-9", SUPPLIER, 9.0)])
+    h2 = DurablePaymentHandler(store, record2, gateway2)
+    gateway2.next_failures = ["timeout_before"]
+    assert h2.handle(make_event("e9", invoice_id="INV-9", amount=9.0)) == OUTCOME_UNKNOWN
+    key9 = payment_key_for(SUPPLIER, "INV-9", "settle")
+    assert h2.resolve_unknown(key9, PAID_STATE, "a.finance", "confirmed with the bank")
+    assert h2.resolve_unknown(key9, FAILED, "b.finance", "changed my mind") is False
+    assert store.status(key9) == PAID_STATE and len(store.resolutions()) == 1
+
+
+# --- notification outbox ---------------------------------------------------------
+
+
+def test_escalation_queues_one_notification(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    handler.sweep()
+    handler.sweep()  # a second sweep must not queue another
+
+    (row,) = store.notifications()
+    assert row["payment_key"] == KEY and row["status"] == NOTIFY_PENDING and row["attempts"] == 0
+
+    received: list = []
+    result = deliver_notifications(store, received.append)
+    assert result == {"sent": [KEY], "failed": [], "skipped": []}
+    (message,) = received
+    assert message["payment_key"] == KEY and message["supplier_id"] == SUPPLIER
+    assert message["invoice_id"] == INVOICE and message["amount"] == 250.0
+    assert message["reason"] == "unknown_past_threshold"
+    assert store.notifications()[0]["status"] == NOTIFY_SENT
+
+    assert deliver_notifications(store, received.append)["sent"] == []  # nothing left to send
+    assert len(received) == 1
+
+
+def test_failed_notification_is_retried_and_then_sent(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    handler.sweep()
+    calls = {"n": 0}
+
+    def flaky(message):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("chat service is down")
+
+    first = deliver_notifications(store, flaky, max_attempts=3)
+    assert first["failed"] == [KEY] and first["sent"] == []
+    row = store.notifications()[0]
+    assert row["status"] == NOTIFY_PENDING and row["attempts"] == 1
+    assert "chat service is down" in row["last_error"]
+
+    second = deliver_notifications(store, flaky, max_attempts=3)
+    assert second["sent"] == [KEY]
+    assert store.notifications()[0]["status"] == NOTIFY_SENT and calls["n"] == 2
+
+
+def test_notification_is_given_up_after_max_attempts(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    handler.sweep()
+
+    def always_down(message):
+        raise ConnectionError("down")
+
+    deliver_notifications(store, always_down, max_attempts=2)
+    deliver_notifications(store, always_down, max_attempts=2)
+    row = store.notifications()[0]
+    assert row["status"] == NOTIFY_FAILED and row["attempts"] == 2  # visible, not silently dropped
+
+    received: list = []
+    assert deliver_notifications(store, received.append, max_attempts=2)["sent"] == []
+    assert received == []
+
+
+def test_notification_for_an_already_resolved_payment_is_skipped(handler, gateway, store, clock):
+    make_stale_unknown(handler, gateway, clock)
+    handler.sweep()
+    assert handler.resolve_unknown(KEY, PAID_STATE, "a.finance", "bank statement shows the debit")
+
+    received: list = []
+    result = deliver_notifications(store, received.append)
+    assert result == {"sent": [], "failed": [], "skipped": [KEY]}
+    assert received == [] and store.notifications()[0]["status"] == NOTIFY_SKIPPED
+
+
+class _Collector(http.server.BaseHTTPRequestHandler):
+    bodies: list = []
+    status = 200
+
+    def do_POST(self):  # noqa: N802 - http.server naming
+        length = int(self.headers["Content-Length"])
+        _Collector.bodies.append(json.loads(self.rfile.read(length)))
+        self.send_response(_Collector.status)
+        self.end_headers()
+
+    def log_message(self, *args):  # keep the test output quiet
+        pass
+
+
+def test_webhook_notifier_posts_json_and_raises_on_http_errors():
+    _Collector.bodies = []
+    _Collector.status = 200
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Collector)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        notifier = WebhookNotifier(f"http://127.0.0.1:{server.server_address[1]}/hook", timeout=5)
+        message = {"payment_key": KEY, "supplier_id": SUPPLIER, "invoice_id": INVOICE,
+                   "amount": 250.0, "unknown_since": "2026-12-01T09:00:00+00:00"}
+        notifier(message)
+        (body,) = _Collector.bodies
+        assert body["payment_key"] == KEY and body["amount"] == 250.0
+        assert KEY in body["text"] and "needs review" in body["text"]
+
+        _Collector.status = 500
+        with pytest.raises(urllib.error.HTTPError):
+            notifier(message)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+# --- the sweep on a timer ---------------------------------------------------------
+
+
+def test_runner_sweeps_on_a_timer_and_notifies_once(db, store, handler, record, gateway, clock):
+    make_stale_unknown(handler, gateway, clock)
+    received: list = []
+    runner = SweepRunner(
+        db, record, gateway, interval=0.05, sender=received.append, clock=clock
+    ).start()
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (received and runner.ticks >= 3):
+            time.sleep(0.02)
+    finally:
+        runner.stop()
+
+    assert not runner.running
+    assert runner.last_error is None
+    assert runner.ticks >= 3  # it swept several times...
+    assert len(received) == 1  # ...and notified only once
+    assert [e["payment_key"] for e in store.escalations()] == [KEY]
+    assert store.status(KEY) == UNKNOWN and gateway.charges == []
 
 
 # --- concurrency and last line -------------------------------------------------

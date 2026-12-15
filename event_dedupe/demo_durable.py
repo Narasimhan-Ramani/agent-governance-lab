@@ -5,8 +5,9 @@
 
 It replays the situations from the README against a real SQLite file and a
 fake payment gateway, prints what the handler decided at each step, and
-checks at the end that the gateway charged each invoice exactly once and
-that the one payment nobody could resolve was escalated.
+checks at the end that every invoice was charged exactly once and that the
+one payment nobody could resolve was escalated, notified, closed by a named
+person, and then paid once.
 
 Lab model only: SQLite and fakes on one machine, no Azure, no real gateway.
 """
@@ -18,14 +19,16 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from event_dedupe.durable import (
+    FAILED,
     DurablePaymentHandler,
     DurableStore,
     IdempotentGateway,
     Invoice,
     SystemOfRecord,
+    deliver_notifications,
     payment_key_for,
 )
 
@@ -119,45 +122,89 @@ def run(db_path: Path) -> int:
     )
 
     clock.advance(minutes=31)
-    notified: List[str] = []
-    result = handler.sweep(on_escalate=notified.append)
+    result = handler.sweep()
     print("\nSweep, 31 minutes later (threshold 30 minutes)")
     print(f"   reconciled by asking the gateway: {result.reconciled or 'none'}")
     print(f"   escalated to a named person:      {result.escalated or 'none'}")
 
-    again = handler.sweep(on_escalate=notified.append)
+    again = handler.sweep()
     print("Sweep again, straight after")
     print(f"   escalated: {again.escalated or 'none'}   already escalated: {again.already_escalated or 'none'}")
+
+    notified: List[str] = []
+
+    def notify(message: Dict[str, object]) -> None:
+        notified.append(str(message["payment_key"]))
+        print(
+            f"   NOTIFY ops: invoice {message['invoice_id']}, amount {message['amount']}, "
+            f"unknown since {message['unknown_since']}"
+        )
+
+    print("\nNotification outbox")
+    first_delivery = deliver_notifications(store, notify)
+    second_delivery = deliver_notifications(store, notify)
+    print(f"   delivered: {len(first_delivery['sent'])}, delivered on a second call: {len(second_delivery['sent'])}")
+
+    key500 = payment_key_for("SUP-1", "INV-500", "settle")
+    print("\nA person closes the escalated payment")
+    handler.resolve_unknown(
+        key500, FAILED, "a.finance", "Bank statement shows no debit for INV-500"
+    )
+    print("   a.finance resolved INV-500 as failed, with evidence")
+    show(
+        "INV-500, event e6 redelivered: the retry pays, because the person confirmed nothing was charged",
+        handler.handle(make_event("e6", "INV-500", 60.0)),
+    )
 
     print("\nPayments table")
     for invoice_id in ("INV-100", "INV-200", "INV-300", "INV-400", "INV-500"):
         key = payment_key_for("SUP-1", invoice_id, "settle")
-        print(f"   {key:<34} status={store.status(key):<8} attempts={store.attempts(key)}")
+        print(
+            f"   {key:<34} status={store.status(key):<8} attempts={store.attempts(key)} "
+            f"won by {store.claimed_by(key)}"
+        )
 
-    print("\nRejected-duplicate log (the audit trail)")
+    print("\nRejected-duplicate log (the audit trail; append-only)")
     for row in store.rejections():
         event = row["event_id"] or "-"
-        print(f"   {row['reason']:<20} event={event:<3} key={row['key']}")
+        winner = row["winning_event_id"] or "-"
+        print(f"   {row['reason']:<20} event={event:<3} winner={winner:<3} key={row['key']}")
 
     print("\nEscalations")
     for row in store.escalations():
         print(f"   {row['reason']:<22} key={row['payment_key']}")
 
+    print("\nResolutions")
+    for row in store.resolutions():
+        print(f"   {row['resolution']:<7} by {row['resolved_by']:<10} key={row['payment_key']}")
+        print(f"           evidence: {row['evidence']}")
+
+    print("\nNotifications")
+    for row in store.notifications():
+        print(f"   {row['status']:<7} attempts={row['attempts']} key={row['payment_key']}")
+
     charged: List[Optional[str]] = [c.invoice_id for c in gateway.charges]
     escalated_keys = [e["payment_key"] for e in store.escalations()]
+    resolutions = store.resolutions()
+    notifications = store.notifications()
     store.close()
 
-    expected_charged = ["INV-100", "INV-200", "INV-300", "INV-400"]
-    expected_escalated = [payment_key_for("SUP-1", "INV-500", "settle")]
+    expected_charged = ["INV-100", "INV-200", "INV-300", "INV-400", "INV-500"]
     print(f"\nGateway charged: {charged}")
-    if (
+    ok = (
         sorted(c for c in charged if c) == expected_charged
-        and escalated_keys == expected_escalated
-        and notified == expected_escalated
-    ):
-        print("OK: four invoices charged once each, and the one unresolved timeout was escalated once.")
+        and escalated_keys == [key500]
+        and notified == [key500]
+        and [r["resolved_by"] for r in resolutions] == ["a.finance"]
+        and [n["status"] for n in notifications] == ["sent"]
+    )
+    if ok:
+        print(
+            "OK: five invoices charged once each; the unresolved timeout was escalated, "
+            "notified once, closed by a named person, then paid once."
+        )
         return 0
-    print("FAIL: an invoice was paid twice, or the unresolved timeout was not escalated exactly once.")
+    print("FAIL: an invoice was paid twice or not at all, or the escalation did not run as expected.")
     return 1
 
 

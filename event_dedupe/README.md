@@ -9,10 +9,10 @@ It has two parts, and each one is a small, dependency-free Python model:
 | Part | File | What it models |
 |---|---|---|
 | 1. In-memory handler | `dedupe.py` | Event-key and invoice-key dedupe with a time-limited memory |
-| 2. Durable handler | `durable.py` | A SQLite store, an atomic payment claim, an *unknown-outcome* state, a gateway that honours idempotency keys, an audit log of rejected duplicates, and a sweep that resolves or escalates unknown payments |
+| 2. Durable handler | `durable.py` | A SQLite store, an atomic payment claim that records the winning event, an *unknown-outcome* state, a gateway that honours idempotency keys, an append-only-guarded audit log, a sweep that resolves or escalates unknown payments, a notification outbox with retry, manual resolution by a named person, and a timer that runs the sweep |
 
 > **This is a lab model, not production code.** Part 2 uses SQLite and fakes on one machine. It has not been
-> run against Azure, a real ERP or a real payment gateway. See [Limits](#limits).
+> run against Azure, a real ERP, a real payment gateway, Teams or any other real service. See [Limits](#limits).
 
 Test case suggested by Gautam Kumar in the comments on my "event-triggered agent pays an invoice" post.
 
@@ -63,10 +63,10 @@ the current folder on `sys.path`, which is what lets the tests do `from event_de
 
 | Goal | Command | Expect |
 |---|---|---|
-| Run every test in the repo | `python -m pytest -v` | `58 passed` at the time of writing: 38 earlier tests plus the 20 for Part 2 |
+| Run every test in the repo | `python -m pytest -v` | `74 passed` at the time of writing: 38 earlier tests plus the 36 for Part 2 |
 | Run only Part 1 tests | `python -m pytest event_dedupe/test_event_dedupe.py -v` | 10 tests pass |
-| Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `20 passed` |
-| Watch Part 2 work, step by step | `python -m event_dedupe.demo_durable` | ends with `OK: four invoices charged once each, and the one unresolved timeout was escalated once.` |
+| Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `36 passed` |
+| Watch Part 2 work, step by step | `python -m event_dedupe.demo_durable` | ends with `OK: five invoices charged once each; the unresolved timeout was escalated, notified once, closed by a named person, then paid once.` |
 
 ---
 
@@ -89,9 +89,14 @@ A handler that pays on every event will pay twice. A handler that only remembers
 twice when the same invoice comes back under a new ID. And a handler that retries blindly after a gateway
 timeout can pay twice because the first call may already have moved the money.
 
-A fourth problem comes with the fix for the third. Once a timeout is recorded as *unknown*, it is only resolved
-when the event happens to come back. If nothing is redelivered, the payment sits unknown. Part 2 includes a
-sweep for exactly that case.
+Fixing the third problem creates a fourth and a fifth:
+
+- **An unknown outcome resolves only if the event comes back.** If nothing is redelivered, the payment sits
+  unknown. Handlers react to what arrives; something else has to find work that has stopped progressing.
+- **Someone has to be told, and someone has to be able to close it.** An unresolved payment needs a person, a
+  record of who decided what and why, and a way to know which event originally won the claim.
+
+Part 2 covers all five.
 
 ---
 
@@ -104,11 +109,15 @@ sweep for exactly that case.
 | **Payment key** | `payment:{supplier_id}:{invoice_id}:{intent}`. Identifies one business payment, whatever event triggered it |
 | **Idempotency key** | A value sent to the payment gateway so a repeated request returns the first result instead of charging again. Here it is the payment key |
 | **Atomic claim** | "Check whether the key exists, and record it" done as one indivisible step, so two handlers cannot both win |
+| **Winning event** | The event whose ID was recorded when the payment's row was first created. Later retries by other events do not change it |
 | **System of record** | The authoritative source for invoice state (the ERP). The handler reads it and never trusts the event payload |
 | **Unknown outcome** | The gateway call timed out. The money may or may not have moved. Nobody knows yet |
 | **Reconciliation** | Asking the gateway what actually happened for a key before deciding to charge again |
-| **Sweep** | A periodic pass over unknown payments that re-checks the gateway and escalates anything still unresolved past a threshold |
-| **Escalation** | A one-time record, plus a callback, that hands an unresolved unknown payment to a named person |
+| **Sweep** | A pass over unknown payments that re-checks the gateway and escalates anything still unresolved past a threshold |
+| **Escalation** | A one-time record that an unresolved unknown payment needs a person |
+| **Notification outbox** | A queue of notifications, one per escalation, that is sent through any callable and retried on failure |
+| **Resolution** | A named person's recorded decision to close an unknown payment as paid or failed, with evidence |
+| **Append-only guard** | Database triggers that refuse UPDATE and DELETE on the log tables. A guard against mistakes, not a security control |
 | **Dead-letter replay** | Re-sending events that were set aside after failing delivery. They can arrive long after the original |
 
 ---
@@ -118,10 +127,10 @@ sweep for exactly that case.
 | File | Purpose |
 |---|---|
 | `event_dedupe/dedupe.py` | Part 1. `DedupeStore`, `SystemOfRecord`, `FakePaymentGateway`, `InvoicePaymentHandler` |
-| `event_dedupe/durable.py` | Part 2. `DurableStore`, `IdempotentGateway`, `DurablePaymentHandler`, `SweepResult` and the outcome constants |
+| `event_dedupe/durable.py` | Part 2. `DurableStore`, `IdempotentGateway`, `DurablePaymentHandler`, `SweepResult`, `deliver_notifications`, `WebhookNotifier`, `SweepRunner` and the outcome constants |
 | `event_dedupe/demo_durable.py` | One-command walkthrough of Part 2 against a real SQLite file |
 | `event_dedupe/test_event_dedupe.py` | The 10 tests for Part 1 |
-| `tests/test_event_dedupe_durable.py` | The 20 tests for Part 2 |
+| `tests/test_event_dedupe_durable.py` | The 36 tests for Part 2 |
 | `event_dedupe/README.md` | This file |
 
 Keep exactly one copy of `test_event_dedupe_durable.py`, in `tests/`. A second copy would run twice and change every total in this README.
@@ -195,7 +204,7 @@ a memory shorter than the retry window, and a handler that only checks the event
 
 Part 1 releases the keys on **any** gateway exception. That is only safe when the failure is known not to
 have charged. A **timeout after the money moved** is an unknown outcome, and releasing the keys lets the
-redelivery pay again. Part 2 exists to model that case.
+redelivery pay again. Part 2 exists to model that case, and what has to happen when no redelivery comes.
 
 ---
 
@@ -207,13 +216,19 @@ redelivery pay again. Part 2 exists to model that case.
  Event Grid ──► DurablePaymentHandler ──► DurableStore (SQLite file)
  (at least once)        │                    ├─ seen_events          event keys
                         │                    ├─ payments             one row per business payment, with a status
-                        │                    ├─ rejected_duplicates  audit log
-                        │                    └─ escalations          unknown payments handed to a person
+                        │                    │                       and the event that won the claim
+                        │                    ├─ rejected_duplicates  audit log            (append-only guard)
+                        │                    ├─ escalations          unresolved unknowns  (append-only guard)
+                        │                    ├─ resolutions          people's decisions   (append-only guard)
+                        │                    └─ notifications        outbox, with retry state
                         │
                         ├──► SystemOfRecord        reads invoice state (fake ERP)
                         └──► IdempotentGateway     charges once per key (fake gateway), the last line
 
- sweep() ──► re-checks unknown payments against the gateway, then marks them paid or escalates them
+ SweepRunner (thread, own connection)
+     every `interval`: handler.sweep()  ──►  deliver_notifications(sender)
+
+ sender: any callable, for example WebhookNotifier(url)        a named person: handler.resolve_unknown(...)
 ```
 
 Why two places? The **store** stops two retries from *starting* the same payment. The **gateway** is the only
@@ -230,10 +245,10 @@ the store. So the gateway, given the same key, is the last line of defence.
  3. read record     invoice exists and supplier matches?                   no → unknown_invoice (event key released)
                     invoice status is "unpaid"?                            no → already_paid
                     event amount (if any) equals record amount?            no → amount_mismatch (event key released)
- 4. claim payment   INSERT payment key with status "pending" (atomic)
+ 4. claim payment   INSERT payment key with status "pending" and this event's ID as the winner (atomic)
         inserted ─────────────────────────────────────────────► go to 5
         already there → look at its status:
-            paid     → duplicate_payment (logged)
+            paid     → duplicate_payment (logged, with the winning event)
             pending  → in_flight (logged, event key released)
             failed   → compare-and-set failed → pending, attempts + 1, go to 5
             unknown  → ask the gateway about the key:
@@ -258,18 +273,33 @@ stateDiagram-v2
     failed --> pending: retry (attempts + 1)
     unknown --> paid: gateway has a charge for the key (redelivery or sweep)
     unknown --> pending: gateway has no record (redelivery, attempts + 1)
+    unknown --> paid: a person confirms it was paid
+    unknown --> failed: a person confirms nothing was charged
     paid --> [*]
 ```
 
 | State | Meaning | What a retry does |
 |---|---|---|
 | `pending` | A handler claimed the payment and is calling the gateway | Rejected as `in_flight` |
-| `paid` | Gateway confirmed the charge | Rejected as `duplicate_payment` |
-| `failed` | Gateway declined. Nothing was charged | Moves back to `pending` and pays |
+| `paid` | Gateway confirmed the charge, or a person confirmed it | Rejected as `duplicate_payment` |
+| `failed` | Gateway declined, or a person confirmed nothing was charged | Moves back to `pending` and pays |
 | `unknown` | The call timed out. Money may have moved | Asks the gateway first. Pays only if the gateway has no record |
 
-Escalation is **not** a state. An escalated payment is still `unknown`; the `escalations` table just records that
+Escalation is **not** a state. An escalated payment is still `unknown`; the `escalations` table records that
 a person has been told.
+
+### Which event won the claim
+
+`payments.claimed_by_event_id` records the ID of the event that created the payment's row. It is written once,
+when the claim is won, and never changed: a later retry by a different event (for example after a decline) pays
+the invoice, but the claim was still won by the first event. `store.claimed_by(payment_key)` reads it.
+
+Every log row written for a payment-level rejection (`duplicate_payment`, `in_flight`, `reconciled_paid`,
+`reconciled_by_sweep`) carries it as `winning_event_id`, next to `event_id`, the event that was turned away. So an
+auditor can answer "this event was rejected, which event won?" from the log alone. For `duplicate_event` rows it is
+empty, because the key that matched is the event itself, not a payment.
+
+The lab has one identifier for "the winning transaction": the event ID. It has no separate gateway transaction ID.
 
 ### Sweeping unknown payments
 
@@ -279,7 +309,7 @@ back, nothing happened. `DurablePaymentHandler.sweep(older_than, on_escalate)` c
 ```python
 from datetime import timedelta
 
-result = handler.sweep(older_than=timedelta(minutes=30), on_escalate=notify_named_person)
+result = handler.sweep(older_than=timedelta(minutes=30))
 ```
 
 For each payment that has been `unknown` for at least `older_than` (default 30 minutes):
@@ -287,7 +317,7 @@ For each payment that has been `unknown` for at least `older_than` (default 30 m
 | Gateway says | Sweep does | Logged as |
 |---|---|---|
 | It has a charge for the payment key | Marks the payment `paid`. **No charge is made.** | `reconciled_by_sweep` in `rejected_duplicates` |
-| It has no record | Leaves the payment `unknown` and **escalates it once** | A row in `escalations`, then `on_escalate(payment_key)` |
+| It has no record | Leaves the payment `unknown` and **escalates it once** | A row in `escalations`, and one queued notification |
 
 Design choices worth knowing:
 
@@ -295,22 +325,96 @@ Design choices worth knowing:
   gateway can lag. A later redelivery can still resolve an escalated payment, and does so correctly (a test covers it).
 - **It never charges.** Retrying is the redelivery path's job, and it asks the gateway first.
 - **Escalation happens once per payment.** The write to `escalations` is an atomic insert, so sweeping again, or two
-  sweeps running together, cannot notify the same payment twice.
-- **The table is the source of truth, the callback is a notification.** The row is written first, then the callback
-  runs. If the callback fails, the escalation is not lost, but the notification is not retried.
+  sweeps running together, cannot escalate the same payment twice.
+- **The escalation and its notification are written together.** One transaction inserts both, so neither exists
+  without the other.
 - **It races safely with the handler.** Both use a compare-and-set on the status. If a redelivery wins, the sweep skips
   that payment.
 
-`sweep()` returns a `SweepResult` whose fields are lists of payment keys:
+`sweep()` returns a `SweepResult` whose fields are lists of payment keys: `reconciled`, `escalated`,
+`already_escalated` and `not_stale`. The optional `on_escalate(payment_key)` callback is called once per new
+escalation, for callers who do not want the outbox below.
 
-| Field | Meaning |
+### Notifications
+
+Each new escalation queues one row in `notifications`. `deliver_notifications(store, sender, max_attempts=5)` sends
+every queued notification through `sender`, which is any callable that takes one dict and raises to signal failure.
+
+```python
+from event_dedupe.durable import deliver_notifications
+
+result = deliver_notifications(store, my_sender)   # {"sent": [...], "failed": [...], "skipped": [...]}
+```
+
+The dict has `payment_key`, `reason`, `escalated_at`, `supplier_id`, `invoice_id`, `amount`, `status`,
+`payment_attempts`, `unknown_since` and `claimed_by_event_id`.
+
+- **A failed send stays queued** with its attempt count and last error, and is tried again on the next call.
+- **After `max_attempts` it is marked `failed`.** It is not deleted, so `store.notifications()` still shows the
+  payment that nobody was told about.
+- **A notification for a payment that has since been resolved is skipped, not sent.**
+- **Delivery is at least once.** If two callers deliver at the same moment, the same notification can go out twice.
+  Sending and marking it sent are two steps, not one.
+
+`WebhookNotifier(url, timeout=5.0)` is a ready-made sender. It POSTs the dict as JSON, with a one-line `text` field
+added, and raises on any HTTP error or timeout. **It has only been tested against a local test server.** It has not
+been tried against Teams, Slack or any other real service, whose payload formats differ.
+
+### Resolving an escalated payment by hand
+
+An escalated payment stays `unknown` until something resolves it. A person can close it:
+
+```python
+handler.resolve_unknown(payment_key, "failed", "a.finance", "Bank statement shows no debit for INV-500")
+```
+
+| Argument | Rule |
 |---|---|
-| `reconciled` | The gateway had the charge, so the payment is now `paid` |
-| `escalated` | Newly escalated in this sweep |
-| `already_escalated` | Still unknown, and escalated by an earlier sweep |
-| `not_stale` | Unknown, but not yet older than `older_than` |
+| `outcome` | `"paid"` or `"failed"`. Anything else raises `ValueError` |
+| `resolved_by` | Must name someone. An empty or blank name raises `ValueError` |
+| `evidence` | Must say how the outcome was established. Empty raises `ValueError` |
 
-The sweep does not schedule itself. In this lab you call it; in a real system a timer, a job or a function would.
+The status change and the row in `resolutions` are written in one transaction. It returns `False`, and changes
+nothing, if the payment is not currently `unknown`, so a payment can be resolved only once and a person cannot
+overwrite a redelivery's result.
+
+Two things to know. The store **trusts the person**: it checks that a name and some evidence were given, not that
+the evidence is true. And resolving as `failed` means the next redelivery will retry the payment. That is only safe
+if nothing was in fact charged, and the gateway's idempotency key is the last line if that check was wrong.
+
+### Running the sweep on a timer
+
+`SweepRunner` runs the sweep, then the notification delivery, every `interval` seconds in a background thread.
+
+```python
+from datetime import timedelta
+from event_dedupe.durable import SweepRunner, WebhookNotifier
+
+runner = SweepRunner(
+    "payments.db", record, gateway,
+    interval=60, older_than=timedelta(minutes=30),
+    sender=WebhookNotifier("https://example.invalid/hook"),   # a placeholder URL
+).start()
+...
+runner.stop()
+```
+
+It opens its own `DurableStore` inside the thread, because a SQLite connection belongs to the thread that opened it.
+An error in one tick is stored in `runner.last_error` and the loop carries on. `runner.ticks` counts completed ticks.
+
+This is an **in-process timer for the lab**. It is not a deployed scheduler: if the process stops, so does the
+sweeping. In a real system the same two calls would run from a job, a timer-triggered function or a scheduler.
+
+### The append-only guard
+
+`rejected_duplicates`, `escalations` and `resolutions` are only ever inserted into. A trigger on each one refuses
+`UPDATE` and `DELETE` with an `IntegrityError` that says the table is append-only.
+
+This is a **guard, not a security control**. Whoever owns the database file can drop the triggers, and a test shows
+exactly that. It stops mistakes, buggy code and casual edits. Real append-only needs database permissions that do not
+allow the application to update or delete, or write-once storage underneath.
+
+`payments`, `seen_events` and `notifications` are not guarded, because they legitimately change.
 
 ### Outcomes
 
@@ -322,7 +426,7 @@ The sweep does not schedule itself. In this lab you call it; in a real system a 
 | `duplicate_payment` | Same supplier + invoice + intent already paid, under a different event ID |
 | `in_flight` | Another handler holds the payment in `pending` right now |
 | `payment_failed` | Gateway declined. Safe to retry on redelivery |
-| `outcome_unknown` | Gateway timed out. The next delivery, or the sweep, will reconcile |
+| `outcome_unknown` | Gateway timed out. The next delivery, the sweep, or a person will resolve it |
 | `unknown_invoice` | Invoice not found, or the supplier does not match |
 | `already_paid` | The record says the invoice is not `unpaid` |
 | `amount_mismatch` | The event's amount differs from the record |
@@ -339,52 +443,72 @@ CREATE TABLE seen_events (
     first_seen TEXT NOT NULL               -- ISO 8601 UTC, from the injected clock
 );
 CREATE TABLE payments (
-    payment_key TEXT PRIMARY KEY,          -- "payment:{supplier}:{invoice}:{intent}"
-    supplier_id TEXT NOT NULL,
-    invoice_id  TEXT NOT NULL,
-    intent      TEXT NOT NULL,             -- default "settle"
-    amount      REAL NOT NULL,             -- taken from the system of record
-    status      TEXT NOT NULL,             -- pending | paid | failed | unknown
-    attempts    INTEGER NOT NULL,          -- starts at 1, +1 on every retry
-    updated_at  TEXT NOT NULL              -- when the status last changed
+    payment_key         TEXT PRIMARY KEY,  -- "payment:{supplier}:{invoice}:{intent}"
+    supplier_id         TEXT NOT NULL,
+    invoice_id          TEXT NOT NULL,
+    intent              TEXT NOT NULL,     -- default "settle"
+    amount              REAL NOT NULL,     -- taken from the system of record
+    status              TEXT NOT NULL,     -- pending | paid | failed | unknown
+    attempts            INTEGER NOT NULL,  -- starts at 1, +1 on every retry
+    updated_at          TEXT NOT NULL,     -- when the status last changed
+    claimed_by_event_id TEXT               -- the event that won the claim; written once
 );
-CREATE TABLE rejected_duplicates (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    key         TEXT NOT NULL,
-    reason      TEXT NOT NULL,             -- an outcome name, or reconciled_by_sweep
-    event_id    TEXT,                      -- NULL when the sweep wrote the row
-    rejected_at TEXT NOT NULL
+CREATE TABLE rejected_duplicates (         -- append-only guard
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    key              TEXT NOT NULL,
+    reason           TEXT NOT NULL,        -- an outcome name, or reconciled_by_sweep
+    event_id         TEXT,                 -- the event turned away; NULL when the sweep wrote the row
+    rejected_at      TEXT NOT NULL,
+    winning_event_id TEXT                  -- the event that won the claim, for payment-level rejections
 );
-CREATE TABLE escalations (
+CREATE TABLE escalations (                 -- append-only guard
     payment_key  TEXT PRIMARY KEY,         -- one row per payment: escalated at most once
     reason       TEXT NOT NULL,            -- unknown_past_threshold
     escalated_at TEXT NOT NULL
 );
+CREATE TABLE resolutions (                 -- append-only guard
+    payment_key TEXT PRIMARY KEY,          -- one row per payment: resolved at most once
+    resolution  TEXT NOT NULL,             -- paid | failed
+    resolved_by TEXT NOT NULL,
+    evidence    TEXT NOT NULL,
+    resolved_at TEXT NOT NULL
+);
+CREATE TABLE notifications (
+    payment_key TEXT PRIMARY KEY,
+    status      TEXT NOT NULL,             -- pending | sent | failed | skipped
+    attempts    INTEGER NOT NULL,
+    last_error  TEXT,
+    created_at  TEXT NOT NULL,
+    sent_at     TEXT
+);
 ```
+
+A database created by an older version is upgraded in place when `DurableStore` opens it: the missing columns are
+added, the missing tables and triggers are created, and existing rows are kept. Old rows simply have no recorded
+winner.
 
 ### How atomicity works
 
 `DurableStore` opens SQLite with `isolation_level=None` (autocommit, so every statement is its own
-transaction), a busy timeout of 10 seconds for ordinary statements, and `PRAGMA journal_mode=WAL`.
-It uses two primitives, and each tells you whether *you* won through `cursor.rowcount`:
+transaction unless a method opens one explicitly), a busy timeout of 10 seconds for ordinary statements, and
+`PRAGMA journal_mode=WAL`. It uses three primitives:
 
-| Primitive | SQL | `rowcount` |
+| Primitive | SQL | What it tells you |
 |---|---|---|
-| Atomic claim (`claim_event`, `claim_payment`, `escalate`) | `INSERT ... ON CONFLICT(key) DO NOTHING` | `1` = you inserted it, `0` = it already existed |
-| Atomic transition (`transition`) | `UPDATE payments SET status = ? ... WHERE payment_key = ? AND status = ?` | `1` = you moved it from the expected status, `0` = someone else got there first |
+| Atomic claim (`claim_event`, `claim_payment`) | `INSERT ... ON CONFLICT(key) DO NOTHING` | `rowcount` 1 = you inserted it, 0 = it already existed |
+| Atomic transition (`transition`) | `UPDATE payments SET status = ? ... WHERE payment_key = ? AND status = ?` | `rowcount` 1 = you moved it from the expected status, 0 = someone else got there first |
+| Small transactions (`escalate`, `resolve_unknown`) | `BEGIN IMMEDIATE` ... `COMMIT`, with `ROLLBACK` on any error | Two writes succeed together or not at all |
 
 Because the check and the write are one statement, two handlers racing on the same payment key cannot both
 win. The loser reads the status and returns `duplicate_payment` or `in_flight`.
 
-`DurableStore` methods: `claim_event`, `release_event`, `claim_payment`, `transition`, `status`, `attempts`,
-`unknown_payments`, `stale_unknowns`, `escalate`, `escalations`, `log_rejection`, `rejections`, `close`.
 Use **one `DurableStore` per thread or process**, all pointing at the same file, to model several handlers
 sharing one store.
 
 **First-time setup is retried.** Switching a new file to WAL and creating the tables need locks that SQLite can
 refuse at once with `database is locked` when another connection is opening the same file. `DurableStore`
-therefore retries setup with a short backoff (every step is `CREATE ... IF NOT EXISTS`, so repeating it is
-safe) and raises the `OperationalError` only after `init_timeout` seconds. Both timeouts are keyword arguments:
+therefore retries setup with a short backoff (every step is idempotent, so repeating it is safe) and raises the
+`OperationalError` only after `init_timeout` seconds. Both timeouts are keyword arguments:
 
 ```python
 DurableStore(path, clock, busy_timeout=10.0, init_timeout=10.0)
@@ -392,15 +516,14 @@ DurableStore(path, clock, busy_timeout=10.0, init_timeout=10.0)
 
 ### The rejected-duplicate log
 
-Every blocked repeat is written to `rejected_duplicates` with its reason, the event ID and a timestamp, so
-finance and auditors can see what was stopped instead of it vanishing. It records `duplicate_event`,
-`duplicate_payment`, `in_flight`, `reconciled_paid` (a retry that found an earlier charge) and
-`reconciled_by_sweep` (a sweep that did the same).
-Read it with `store.rejections()`, which returns a list of dicts with keys `key`, `reason`, `event_id`
-and `rejected_at`.
+Every blocked repeat is written to `rejected_duplicates` with its reason, the event ID, the winning event ID where
+there is one, and a timestamp, so finance and auditors can see what was stopped instead of it vanishing. It records
+`duplicate_event`, `duplicate_payment`, `in_flight`, `reconciled_paid` (a retry that found an earlier charge) and
+`reconciled_by_sweep` (a sweep that did the same). Read it with `store.rejections()`, which returns a list of dicts
+with keys `key`, `reason`, `event_id`, `rejected_at` and `winning_event_id`.
 
-The log is written by code that only inserts into it. Nothing in the database enforces that: it is not
-append-only in any tamper-proof sense.
+It is written by code that only inserts into it, and guarded by triggers. See [the append-only guard](#the-append-only-guard)
+for what that does and does not give you.
 
 ### The gateway stub
 
@@ -416,7 +539,7 @@ Queue failures with `gateway.next_failures = [...]`. Each call takes the first e
 | `"timeout_before"` | Raises `GatewayTimeout` before charging | No |
 | `"timeout_after"` | **Charges**, then raises `GatewayTimeout`. The hard case | **Yes** |
 
-### Test cases (20)
+### Test cases (36)
 
 Each test uses a fresh SQLite file under pytest's `tmp_path` and a fake clock.
 
@@ -433,11 +556,27 @@ Each test uses a fresh SQLite file under pytest's `tmp_path` and a fake clock.
 | `test_timeout_before_charge_retries_and_pays` | Timeout before charging gives `unknown` with no charge. Redelivery finds no record and pays once |
 | `test_stale_unknowns_only_after_threshold` | An unknown payment is not stale at 0 or 29 minutes, and is stale after 31 |
 | `test_sweep_reconciles_when_gateway_has_the_charge` | Timeout after charging, then a sweep after 31 minutes: the payment becomes `paid`, it is logged as `reconciled_by_sweep`, and the charge count stays 1 |
-| `test_sweep_escalates_once_when_gateway_has_no_record` | Timeout before charging, then two sweeps: the payment is escalated and the callback fires once, the status stays `unknown`, nothing is charged, and the second sweep reports it as already escalated |
+| `test_sweep_escalates_once_when_gateway_has_no_record` | Timeout before charging, then two sweeps: escalated once, the callback fires once, the status stays `unknown`, nothing is charged |
 | `test_sweep_leaves_fresh_unknowns_alone` | An unknown payment only 5 minutes old is reported as `not_stale` and is not touched |
 | `test_redelivery_after_sweep_is_a_duplicate_not_a_second_charge` | After the sweep marks a payment paid, the redelivered event is `duplicate_payment` and the charge count stays 1 |
 | `test_escalated_unknown_still_resolves_on_redelivery` | An escalated payment is later paid by a redelivery. One charge, status `paid` |
-| `test_two_handlers_racing_pay_once` | Two threads, each with its own connection and a barrier, race on the same invoice. One charge. Results are `paid` plus `duplicate_payment` or `in_flight`. Every wait has a timeout and a failing thread aborts the barrier, so a problem shows up as a failed test, never a frozen run |
+| `test_log_tables_refuse_update_and_delete` | Through a separate connection, `UPDATE` and `DELETE` on all three guarded tables are refused with "append-only", and the rows are unchanged |
+| `test_append_only_guard_is_not_security` | A connection that drops the trigger can then delete the rows. The guard stops mistakes, not an owner |
+| `test_payment_records_the_event_that_won_the_claim` | After `e1` pays, the payment row records `e1` as the winner |
+| `test_rejections_name_the_winning_event` | A re-publish `e2` is rejected, and the log row names `e2` as the rejected event and `e1` as the winner |
+| `test_retry_by_another_event_keeps_the_original_winner` | `e1` is declined and `e2` retries and pays. The winner stays `e1` |
+| `test_old_database_is_migrated_in_place` | A database from before the new columns and tables is upgraded on open. Old rows survive with no winner, the guard is added, and opening it again does not fail |
+| `test_resolve_unknown_as_paid` | A person resolves an escalated payment as paid. Status `paid`, a resolution row with name and evidence, no charge, and the sweep leaves it alone |
+| `test_resolve_unknown_as_failed_then_redelivery_pays_once` | A person resolves it as failed. The redelivery retries and pays once |
+| `test_resolution_needs_a_named_person_and_evidence` | An invalid outcome, a blank name and empty evidence each raise `ValueError` and change nothing |
+| `test_only_an_unknown_payment_can_be_resolved_and_only_once` | A paid payment cannot be resolved, and a second resolution of the same payment returns `False` and changes nothing |
+| `test_escalation_queues_one_notification` | Two sweeps queue one notification. Delivery sends the full message once and a second delivery sends nothing |
+| `test_failed_notification_is_retried_and_then_sent` | A sender that fails once leaves the notification pending with the error recorded. The next delivery sends it |
+| `test_notification_is_given_up_after_max_attempts` | A sender that always fails marks the notification `failed` after the limit, still visible, and it is not retried further |
+| `test_notification_for_an_already_resolved_payment_is_skipped` | A payment resolved before delivery is skipped, not sent |
+| `test_webhook_notifier_posts_json_and_raises_on_http_errors` | Against a local test server, the notifier POSTs the JSON, and an HTTP 500 raises |
+| `test_runner_sweeps_on_a_timer_and_notifies_once` | A runner on a 50 ms timer sweeps at least three times, escalates once and notifies once, with no error and no charge |
+| `test_two_handlers_racing_pay_once` | Two threads, each with its own connection and a barrier, race on the same invoice. One charge. Every wait has a timeout and a failing thread aborts the barrier, so a problem shows up as a failed test, never a frozen run |
 | `test_store_creation_waits_out_a_locked_database` | Another connection holds an exclusive lock on the file for 0.4 seconds. Creating the store retries and succeeds once the lock is released |
 | `test_store_creation_gives_up_with_a_clear_error` | The lock outlasts `init_timeout`. Creating the store raises `sqlite3.OperationalError` mentioning `locked` instead of waiting forever |
 | `test_gateway_is_last_line_when_store_is_bypassed` | Calling the gateway twice with the same key returns the same charge. One charge |
@@ -482,30 +621,48 @@ Sweep, 31 minutes later (threshold 30 minutes)
 Sweep again, straight after
    escalated: none   already escalated: ['payment:SUP-1:INV-500:settle']
 
-Payments table
-   payment:SUP-1:INV-100:settle       status=paid     attempts=1
-   payment:SUP-1:INV-200:settle       status=paid     attempts=1
-   payment:SUP-1:INV-300:settle       status=paid     attempts=2
-   payment:SUP-1:INV-400:settle       status=paid     attempts=1
-   payment:SUP-1:INV-500:settle       status=unknown  attempts=1
+Notification outbox
+   NOTIFY ops: invoice INV-500, amount 60.0, unknown since 2026-12-02T10:00:00+00:00
+   delivered: 1, delivered on a second call: 0
 
-Rejected-duplicate log (the audit trail)
-   duplicate_event      event=e1  key=event:/erp/invoices:e1
-   duplicate_payment    event=e2  key=payment:SUP-1:INV-100:settle
-   reconciled_paid      event=e3  key=payment:SUP-1:INV-200:settle
-   reconciled_by_sweep  event=-   key=payment:SUP-1:INV-400:settle
+A person closes the escalated payment
+   a.finance resolved INV-500 as failed, with evidence
+10. INV-500, event e6 redelivered: the retry pays, because the person confirmed nothing was charged
+   -> paid              (gateway charges so far: 5)
+
+Payments table
+   payment:SUP-1:INV-100:settle       status=paid     attempts=1 won by e1
+   payment:SUP-1:INV-200:settle       status=paid     attempts=1 won by e3
+   payment:SUP-1:INV-300:settle       status=paid     attempts=2 won by e4
+   payment:SUP-1:INV-400:settle       status=paid     attempts=1 won by e5
+   payment:SUP-1:INV-500:settle       status=paid     attempts=2 won by e6
+
+Rejected-duplicate log (the audit trail; append-only)
+   duplicate_event      event=e1  winner=-   key=event:/erp/invoices:e1
+   duplicate_payment    event=e2  winner=e1  key=payment:SUP-1:INV-100:settle
+   reconciled_paid      event=e3  winner=e3  key=payment:SUP-1:INV-200:settle
+   reconciled_by_sweep  event=-   winner=e5  key=payment:SUP-1:INV-400:settle
 
 Escalations
    unknown_past_threshold key=payment:SUP-1:INV-500:settle
 
-Gateway charged: ['INV-100', 'INV-200', 'INV-300', 'INV-400']
-OK: four invoices charged once each, and the one unresolved timeout was escalated once.
+Resolutions
+   failed  by a.finance  key=payment:SUP-1:INV-500:settle
+           evidence: Bank statement shows no debit for INV-500
+
+Notifications
+   sent    attempts=1 key=payment:SUP-1:INV-500:settle
+
+Gateway charged: ['INV-100', 'INV-200', 'INV-300', 'INV-400', 'INV-500']
+OK: five invoices charged once each; the unresolved timeout was escalated, notified once, closed by a named person, then paid once.
 ```
 
 Steps 4 and 5 show a timeout that a redelivery resolves. Steps 8 and 9 show two timeouts that nobody
 redelivers. In step 8 the gateway **did** charge, so the sweep finds the charge and marks the payment paid
 without charging again. In step 9 the gateway has no record, so the sweep cannot tell whether anything
-happened. It leaves the payment `unknown` and escalates it once. It does not guess.
+happened. It leaves the payment `unknown`, escalates it once and queues one notification. After a person
+confirms from outside the system that nothing was charged, the payment is closed as failed and the redelivery
+pays it, once. The log shows which event won each claim.
 
 To keep the SQLite file so you can look inside it, pass a path that does not exist yet:
 
@@ -521,9 +678,10 @@ python -m event_dedupe.demo_durable --db demo.db
 from datetime import timedelta
 from event_dedupe.durable import (
     DurablePaymentHandler, DurableStore, IdempotentGateway, Invoice, SystemOfRecord,
+    deliver_notifications,
 )
 
-store = DurableStore("payments.db")                       # created if missing
+store = DurableStore("payments.db")                       # created or upgraded if needed
 record = SystemOfRecord([Invoice("INV-1", "SUP-1", 250.0)])
 gateway = IdempotentGateway()
 handler = DurablePaymentHandler(store, record, gateway)  # intent defaults to "settle"
@@ -534,9 +692,10 @@ event = {"id": "e1", "source": "/erp/invoices",
 print(handler.handle(event))   # paid
 print(handler.handle(event))   # duplicate_event
 
-# Run this on a timer. It resolves or escalates payments that stayed unknown.
-result = handler.sweep(older_than=timedelta(minutes=30), on_escalate=print)
+# Run these two on a timer (or use SweepRunner).
+result = handler.sweep(older_than=timedelta(minutes=30))
 print(result.reconciled, result.escalated)
+print(deliver_notifications(store, print))   # any callable works as the sender
 store.close()
 ```
 
@@ -550,9 +709,11 @@ Pass a second argument to `DurableStore(path, clock)` to inject a clock (any cal
 Python's `sqlite3` module is enough; you do not need the `sqlite3` command-line tool.
 
 ```
-python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select payment_key, status, attempts from payments')]"
-python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select reason, event_id, rejected_at from rejected_duplicates')]"
+python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select payment_key, status, attempts, claimed_by_event_id from payments')]"
+python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select reason, event_id, winning_event_id, rejected_at from rejected_duplicates')]"
 python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select * from escalations')]"
+python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select * from resolutions')]"
+python -c "import sqlite3; c=sqlite3.connect('demo.db'); [print(r) for r in c.execute('select payment_key, status, attempts, last_error from notifications')]"
 ```
 
 WAL mode creates side files next to the database (`demo.db-wal` and `demo.db-shm`). Delete all three to
@@ -569,8 +730,11 @@ start clean. Avoid putting a database you keep inside a folder that a cloud-sync
 | `no tests ran` for `python -m pytest event_dedupe/test_event_dedupe.py -v` | The tests for Part 1 are not in that file on your copy. Run `python -m pytest --collect-only -q` to see where they live |
 | `sqlite3.OperationalError` mentioning a syntax error near `ON` | Your SQLite is probably older than 3.24, which lacks `ON CONFLICT ... DO NOTHING`. Check with the version command in [Quick start](#quick-start) |
 | `sqlite3.OperationalError: database is locked` | Another process holds the file. Ordinary statements wait up to `busy_timeout` (10 s) and first-time setup retries for `init_timeout` (10 s). If it persists, close the other process or keep the database out of a cloud-synced folder |
+| `sqlite3.IntegrityError: ... is append-only: UPDATE refused` (or `DELETE`) | The guard is working. `rejected_duplicates`, `escalations` and `resolutions` can only be inserted into. Do not edit them |
+| A notification stays `pending` | No one has called `deliver_notifications` since the escalation, or the sender keeps failing. Check `last_error` in `notifications`. After `max_attempts` it becomes `failed` |
+| A notification is `skipped` | The payment was resolved before the notification was sent, so nothing needed sending |
+| `resolve_unknown` returns `False` | The payment is not `unknown` (a redelivery, the sweep or another person already resolved it). Check `store.status(key)` |
 | A test run stops printing and never finishes | Press `Ctrl+C`, then run it with `-o faulthandler_timeout=20` to print where each thread is stuck. Check you have a single, current copy of `tests/test_event_dedupe_durable.py` |
-| `sqlite3.OperationalError: no such table: escalations` | The database file was created by an older version of `durable.py`. Delete it, or open it with the current `DurableStore`, which creates missing tables |
 | Demo prints `error: demo.db already exists` | `--db` refuses to overwrite. Delete `demo.db`, `demo.db-wal` and `demo.db-shm`, or choose another path |
 | Counts differ from this README | Run `git status` and `python -m pytest --collect-only -q`. An untracked or duplicated test file changes the totals |
 
@@ -586,9 +750,12 @@ This is the design, not something the lab tests against real services.
 | `IdempotentGateway` | The payment provider's idempotency-key support. Check how long the provider keeps a key, and send the same key on every retry |
 | `SystemOfRecord` | A read from the ERP at the moment of payment |
 | `seen_events` with no expiry | Keep records at least as long as the longest retry plus any dead-letter replay, then expire them deliberately |
-| `rejected_duplicates` | An append-only audit log that finance and auditors can query |
-| `sweep()` called by hand | A timer or scheduled job. Pick the threshold from the gateway's real settlement lag, not from a guess |
-| `on_escalate` callback | A ticket, queue or page that reaches a named owner, with retries. The lab only records the escalation and calls a function |
+| Triggers on the log tables | Database permissions that do not let the application update or delete those rows, or write-once storage. Triggers can be dropped by the file's owner |
+| `event_id` as the winner | The payment provider's own transaction ID as well, once there is a real one |
+| `SweepRunner` thread | A timer-triggered function, job or scheduler, with its own monitoring. Pick the threshold from the gateway's real settlement lag, not from a guess |
+| `WebhookNotifier` | A sender for the real channel (ticket, queue, chat or page), tested against it, with the sender's own authentication and payload format |
+| Outbox delivered at least once | Idempotent notifications, or a de-duplicating consumer, so a repeat is harmless |
+| `resolve_unknown` trusting the person | An access check on who may resolve, and evidence that is checked or attached, not just typed |
 | `amount REAL` | Integer minor units or a decimal type. Floats are for brevity here |
 | Nothing for `pending` | A lease or timeout, so a crashed handler does not leave a payment stuck |
 | Gateway `lookup` that always knows | A real status query, which may lag. Reconcile against settlement data as well |
@@ -599,12 +766,14 @@ This is the design, not something the lab tests against real services.
 
 - **In-process model.** One SQLite file on one machine. Atomicity is demonstrated across threads that each have their own connection, not across machines.
 - **Fakes.** The system of record and gateway are stand-ins. The gateway's `lookup` has perfect memory, which a real provider may not.
-- **The sweep is not a scheduler.** Nothing calls `sweep()` for you, and the threshold is a parameter you must choose. Too short and you escalate payments a slow gateway would have confirmed; too long and an unresolved payment waits.
-- **Escalation is a record and a callback.** It is not a month-end reconciliation process, a queue with owners, or a page. The callback is not retried if it fails, although the `escalations` row remains.
-- **Escalated payments stay unknown.** The lab has no manual resolution step: nothing lets a person mark an escalated payment paid or failed once they have checked.
+- **The append-only guard is not security.** The triggers can be dropped by whoever owns the file, and a test shows it. It stops mistakes and casual edits only. There is also no hash chain, so tampering is not detectable.
+- **The sweep needs something to run it.** `SweepRunner` is an in-process thread. If the process stops, sweeping stops. The threshold is a parameter you must choose: too short and you escalate payments a slow gateway would have confirmed; too long and an unresolved payment waits.
+- **Notifications are at least once.** Sending and marking sent are two steps, so two concurrent deliverers can send the same notification twice. `WebhookNotifier` has been tested only against a local test server, not against Teams, Slack or any real service.
+- **Manual resolution trusts the person.** The store checks that a name and some evidence were given, not that either is true, and it has no check on who is allowed to resolve.
+- **The winner is recorded for new payments only.** Payments created before the column existed have none. The winning ID is an event ID; there is no separate gateway transaction ID. `duplicate_event` rows have no winner.
 - **Stuck `pending`.** If a process dies after claiming but before recording an outcome, the row stays `pending` and later attempts return `in_flight`. There is no lease, timeout or sweeper for `pending`. The sweep covers only `unknown`. Only `GatewayDeclined` and `GatewayTimeout` are handled; any other exception leaves the row `pending`.
-- **Locking is tested on Linux, not on Windows file locking.** The retry on first-time setup is tested by holding a real lock from another connection; whether it is enough under every Windows or network-drive locking behaviour is not shown here.
-- **No expiry or cleanup.** `seen_events`, `payments` and `escalations` grow without bound.
+- **Locking is tested on Linux and one Windows machine, not across every file system.** The retry on first-time setup is tested by holding a real lock from another connection; whether it is enough under every Windows or network-drive locking behaviour is not shown here.
+- **No expiry or cleanup.** `seen_events`, `payments`, the log tables and `notifications` grow without bound.
 - **Money as floats.** `amount` is a `REAL` for simplicity.
 - **`already_paid` keeps the event key.** This matches Part 1: a later redelivery is `duplicate_event`.
 - **Part 1 releases keys on any gateway exception.** That is the gap Part 2 addresses. It is left unchanged so the failure stays visible.
@@ -617,5 +786,5 @@ This is the design, not something the lab tests against real services.
 
 - **Gautam Kumar** suggested the test case: the same event delivered twice should give one payment.
 - **Pankaj Ikhar** recommended enforcing a unique payment intent at the database level with an atomic claim, passing the same idempotency key to the payment provider, and reconciling payments that stay unknown beyond a threshold.
-- **Angelena Magoula** suggested logging rejected duplicates as audit exceptions instead of dropping them silently, and routing unresolved unknown timeouts to an exception queue for finance.
-- **Mann Limbachiya** asked whether an unknown payment should raise a human-intervention flag or wait for the next sweep, which led to the sweep and the escalation.
+- **Angelena Magoula** suggested logging rejected duplicates as audit exceptions, keeping that log append-only, recording the winning transaction ID, and routing unresolved unknown timeouts to an exception queue for finance.
+- **Mann Limbachiya** asked whether an unknown payment should raise a human-intervention flag or wait for the next sweep, which led to the sweep, the escalation and the notification outbox.
