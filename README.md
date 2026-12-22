@@ -1,20 +1,19 @@
 # Agent Governance Lab
 
 A practical, open-source lab for testing governance controls around AI agents.
-
 Each experiment is small, runnable and makes one defensible claim. Together they test three questions that are often blended together: what changed, whether the change matters, and whether the resulting action is actually authorized.
 
 ## Experiments
 
 | Experiment | Question it answers | Folder |
 |---|---|---|
-| **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | [`mcp_catalogue_diff/`](mcp_catalogue_diff/) |
-| **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | [`authz_matrix/`](authz_matrix/) |
-| **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | [`event_dedupe/`](event_dedupe/) |
+| **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | `mcp_catalogue_diff/` |
+| **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | `authz_matrix/` |
+| **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | `event_dedupe/` |
 
 Each experiment folder has its own README with the scenario, the test cases and the limits of the model.
 
-These are lab models, not production code. State is kept in memory, and business systems such as payment gateways and systems of record are fakes, so the tests can count exactly what happened.
+These are lab models, not production code. Most experiments keep state in memory. Event Dedupe Part 2 uses SQLite. In every experiment, business systems such as payment gateways and systems of record are fakes, so the tests can count exactly what happened.
 
 ## Governance model
 
@@ -70,6 +69,7 @@ agent-governance-lab/
 ├── fixtures/                # Sample catalogues for MCP Catalogue Diff
 ├── authz_matrix/            # Experiment 2: tool permission vs transaction authority
 ├── event_dedupe/            # Experiment 3: same event twice -> one payment
+├── scripts/                 # Demo and check scripts
 └── tests/
 ```
 
@@ -77,7 +77,7 @@ agent-governance-lab/
 
 - Python 3.10 or later
 - No runtime third-party dependencies
-- `pytest` to run the full test suite
+- pytest to run the full test suite
 - Git, if you want to contribute or use the GitHub Actions workflow
 
 ## Quick start
@@ -104,13 +104,22 @@ python -m pytest -v
 ### 4. Run one experiment
 
 ```bash
-python -m pytest event_dedupe -v
+# event_dedupe: Part 1, Part 2 (durable) and the escalation policy
+python -m pytest event_dedupe tests/test_event_dedupe_durable.py tests/test_escalation_policy.py -v
+
+# MCP catalogue diff
 python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json
 ```
 
-See each experiment's README for its own commands and expected results.
+To run every check and save the evidence (PowerShell):
 
----
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run_all_checks.ps1
+```
+
+It writes a timestamped folder under `reports/` (not committed) with the verbose test list, JUnit XML, repeat-run output, demo output and a one-page summary.
+
+See each experiment's README for its own commands and expected results.
 
 ## Experiment 1: MCP Catalogue Diff
 
@@ -477,8 +486,6 @@ That is expected when `--fail-on-drift` is supplied and drift is found. Review t
 
 The input was invalid or an execution error occurred. Check file paths and JSON validity first.
 
----
-
 ## Experiment 2: Authority Matrix
 
 **Tool permission is not transaction authority.** An agent being permitted to call `issue_refund` does not mean every refund the agent requests is authorized.
@@ -487,9 +494,7 @@ A gateway, agent runtime or MCP tool registry can decide whether an agent may in
 
 This experiment places that decision in deterministic business logic and turns it into executable Python tests.
 
-See [`authz_matrix/README.md`](authz_matrix/README.md) for the scenarios and test cases.
-
----
+See `authz_matrix/README.md` for the scenarios and test cases.
 
 ## Experiment 3: Event Dedupe
 
@@ -506,12 +511,14 @@ The handler checks:
 Two tests pay twice on purpose to show the failure modes: a dedupe memory shorter than the retry window, and a check on the event ID alone.
 
 ```bash
-python -m pytest event_dedupe -v
+python -m pytest event_dedupe/test_event_dedupe.py -v
 ```
 
-Test case suggested by Gautam Kumar. See [`event_dedupe/README.md`](event_dedupe/README.md) for the full test table and limits.
+Test case suggested by Gautam Kumar. See `event_dedupe/README.md` for the full test table and limits.
 
----
+**Part 2 (durable).** `event_dedupe/durable.py` keeps the same checks in SQLite, so claims survive a restart and two handlers racing for one payment pay once. A timeout after a charge is recorded as Unknown, never as failed. After 30 minutes, a sweep re-checks each Unknown payment with the gateway using the original payment key. If it finds no charge, it escalates once, queues one notification, and lets a named person resolve the payment with evidence. The evidence is not independently verified.
+
+**Escalation policy (standalone).** `event_dedupe/escalation_policy.py` adds versioned windows, a change trail, maker-checker and resolver authority, with 21 tests. The sweep does not call it yet.
 
 ## CI integration
 
@@ -574,7 +581,7 @@ It does not protect against:
 - Credential theft
 - Missing or altered audit records
 - A server returning one catalogue during review and another at runtime
-- Concurrency issues in production stores (the lab models use in-memory, single-threaded state)
+- Concurrency and durability issues in production stores (the lab uses in-memory state, or SQLite on one machine for Event Dedupe Part 2; the race test covers two handlers on one SQLite file, not a distributed store)
 
 Use defense in depth: protected baselines, signed build artefacts, runtime authorization, gateway controls, downstream business validation, durable idempotency stores, logging and behavioural evaluation.
 
@@ -610,7 +617,7 @@ Potential future work includes:
 
 - Caller identity versus backend identity tests
 - No-state-change regression tests
-- Policy and tool-catalogue version stamping
+- Policy and tool-catalogue version stamping (policy versioning exists as a standalone module in `event_dedupe`; wiring it into the sweep is next)
 - Model replacement manifests
 - Retrieval-source version recall
 - Cost and quality evaluation per model route

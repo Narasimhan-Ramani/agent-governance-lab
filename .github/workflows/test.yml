@@ -28,7 +28,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
       - name: Run event dedupe tests
-        run: python -m pytest event_dedupe -v
+        run: python -m pytest -v
 
       - name: Run sample drift check
         run: |

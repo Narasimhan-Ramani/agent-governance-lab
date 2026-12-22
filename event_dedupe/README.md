@@ -29,10 +29,11 @@ Test case suggested by Gautam Kumar in the comments on my "event-triggered agent
 7. [Instant demo](#instant-demo)
 8. [Using it from your own code](#using-it-from-your-own-code)
 9. [Inspecting the database](#inspecting-the-database)
-10. [Troubleshooting](#troubleshooting)
-11. [From lab to production](#from-lab-to-production)
-12. [Limits](#limits)
-13. [Credits](#credits)
+10. [Escalation policy: versioned windows, change trail, maker-checker](#escalation-policy-versioned-windows-change-trail-maker-checker)
+11. [Troubleshooting](#troubleshooting)
+12. [From lab to production](#from-lab-to-production)
+13. [Limits](#limits)
+14. [Credits](#credits)
 
 ---
 
@@ -63,9 +64,10 @@ the current folder on `sys.path`, which is what lets the tests do `from event_de
 
 | Goal | Command | Expect |
 |---|---|---|
-| Run every test in the repo | `python -m pytest -v` | `74 passed` at the time of writing: 38 earlier tests plus the 36 for Part 2 |
+| Run every test in the repo | `python -m pytest -v` | `95 passed` at the time of writing: 38 earlier tests, the 36 for Part 2 and the 21 for the escalation policy |
 | Run only Part 1 tests | `python -m pytest event_dedupe/test_event_dedupe.py -v` | 10 tests pass |
 | Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `36 passed` |
+| Run only the escalation policy tests | `python -m pytest tests/test_escalation_policy.py -v` | `21 passed` |
 | Watch Part 2 work, step by step | `python -m event_dedupe.demo_durable` | ends with `OK: five invoices charged once each; the unresolved timeout was escalated, notified once, closed by a named person, then paid once.` |
 
 ---
@@ -131,6 +133,8 @@ Part 2 covers all five.
 | `event_dedupe/demo_durable.py` | One-command walkthrough of Part 2 against a real SQLite file |
 | `event_dedupe/test_event_dedupe.py` | The 10 tests for Part 1 |
 | `tests/test_event_dedupe_durable.py` | The 36 tests for Part 2 |
+| `tests/test_escalation_policy.py` | The 21 tests for the escalation policy |
+| `event_dedupe/escalation_policy.py` | Versioned windows, change trail, maker-checker. Standalone: the sweep does not call it yet |
 | `event_dedupe/README.md` | This file |
 
 Keep exactly one copy of `test_event_dedupe_durable.py`, in `tests/`. A second copy would run twice and change every total in this README.
@@ -721,6 +725,43 @@ start clean. Avoid putting a database you keep inside a folder that a cloud-sync
 
 ---
 
+## Escalation policy: versioned windows, change trail, maker-checker
+
+**Status:** standalone module (`event_dedupe/escalation_policy.py`) with its own tests (`tests/test_escalation_policy.py`, 21 tests). The sweep in `durable.py` does **not** call it yet. The sweep still uses its fixed 30-minute default, and its escalation records hold only the payment key, a reason and a timestamp.
+
+What the module adds:
+
+| Rule | Behaviour |
+|---|---|
+| Versioned policy | Each approved window change is a new, append-only version |
+| Entry stamp | A payment records the policy version and window in force when it first became Unknown. The first record wins |
+| Applied window | The shorter of the entry window and the current window. Tightening reaches payments already waiting, and loosening only affects new ones |
+| Escalation evidence | Entry window, sweep window, applied window, both policy versions, release hash and time of decision. One escalation per payment |
+| Maker-checker | A policy change needs a proposer and a different approver. Even the first policy needs two people |
+| Resolver authority | Resolvers need a grant from someone else. Anyone who proposed or approved a policy version applied to an escalation cannot resolve it |
+
+Run the walkthrough, which prints expected and actual values for nine scenarios:
+
+```bash
+python scripts/demo_escalation_policy.py
+```
+
+Run only the policy tests:
+
+```bash
+python -m pytest tests/test_escalation_policy.py -v
+```
+
+Limits:
+
+- SQLite and fake services. Not tested on Azure or against a real gateway.
+- Identities are plain strings that nothing authenticates.
+- The append-only triggers are a guard against normal SQL. They are not tamper-proofing.
+- The release hash records the code, not the deployed environment.
+- Not yet built: amount or period tiers, cumulative counterparty exposure, separate alert timing, and a finance view.
+
+Design points came from comments on the earlier posts: Angelena Magoula (asymmetric in-flight rule, maker-checker, audit fields), Mann Limbachiya (immediate flag versus sweep), Gautam Kumar (finance visibility) and Pankaj Ikhar (reconcile past a threshold).
+
 ## Troubleshooting
 
 | Symptom | Cause and fix |
@@ -781,6 +822,7 @@ This is the design, not something the lab tests against real services.
 - **Not a security or compliance control by itself.** It shows where the checks sit. It is not evidence for any audit standard.
 
 ---
+- The escalation policy is a standalone module; the sweep does not call it yet.
 
 ## Credits
 
