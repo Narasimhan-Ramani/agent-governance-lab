@@ -318,7 +318,7 @@ from datetime import timedelta
 result = handler.sweep(older_than=timedelta(minutes=30))
 ```
 
-For each payment that has been `unknown` for at least `older_than` (default 30 minutes):
+For each payment that has been `unknown` for at least the window (`older_than`, default 30 minutes; with an escalation policy attached the window comes from the policy instead, see "Escalation policy" below):
 
 | Gateway says | Sweep does | Logged as |
 |---|---|---|
@@ -798,7 +798,7 @@ This is the design, not something the lab tests against real services.
 | `SweepRunner` thread | A timer-triggered function, job or scheduler, with its own monitoring. Pick the threshold from the gateway's real settlement lag, not from a guess |
 | `WebhookNotifier` | A sender for the real channel (ticket, queue, chat or page), tested against it, with the sender's own authentication and payload format |
 | Outbox delivered at least once | Idempotent notifications, or a de-duplicating consumer, so a repeat is harmless |
-| `resolve_unknown` trusting the person | An access check on who may resolve, and evidence that is checked or attached, not just typed |
+| `resolve_unknown` trusting the person | Authenticated identities, an access check tied to them, and evidence that is checked or attached, not just typed. The optional policy adds a grant check on plain-string names, which models the control and is not the control |
 | `amount REAL` | Integer minor units or a decimal type. Floats are for brevity here |
 | Nothing for `pending` | A lease or timeout, so a crashed handler does not leave a payment stuck |
 | Gateway `lookup` that always knows | A real status query, which may lag. Reconcile against settlement data as well |
@@ -812,7 +812,7 @@ This is the design, not something the lab tests against real services.
 - **The append-only guard is not security.** The triggers can be dropped by whoever owns the file, and a test shows it. It stops mistakes and casual edits only. There is also no hash chain, so tampering is not detectable.
 - **The sweep needs something to run it.** `SweepRunner` is an in-process thread. If the process stops, sweeping stops. The threshold is a parameter you must choose: too short and you escalate payments a slow gateway would have confirmed; too long and an unresolved payment waits.
 - **Notifications are at least once.** Sending and marking sent are two steps, so two concurrent deliverers can send the same notification twice. `WebhookNotifier` has been tested only against a local test server, not against Teams, Slack or any real service.
-- **Manual resolution trusts the person.** The store checks that a name and some evidence were given, not that either is true, and it has no check on who is allowed to resolve.
+- **Manual resolution trusts the person unless a policy is attached.** Without an escalation policy, the store checks that a name and some evidence were given, not that either is true, and it has no check on who is allowed to resolve. With a policy attached, a resolver grant and segregation-of-duties checks are enforced, but identities are still plain strings that nothing authenticates, and the evidence is still not verified.
 - **The winner is recorded for new payments only.** Payments created before the column existed have none. The winning ID is an event ID; there is no separate gateway transaction ID. `duplicate_event` rows have no winner.
 - **Stuck `pending`.** If a process dies after claiming but before recording an outcome, the row stays `pending` and later attempts return `in_flight`. There is no lease, timeout or sweeper for `pending`. The sweep covers only `unknown`. Only `GatewayDeclined` and `GatewayTimeout` are handled; any other exception leaves the row `pending`.
 - **Locking is tested on Linux and one Windows machine, not across every file system.** The retry on first-time setup is tested by holding a real lock from another connection; whether it is enough under every Windows or network-drive locking behaviour is not shown here.

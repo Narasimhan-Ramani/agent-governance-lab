@@ -516,7 +516,7 @@ python -m pytest event_dedupe/test_event_dedupe.py -v
 
 Test case suggested by Gautam Kumar. See `event_dedupe/README.md` for the full test table and limits.
 
-**Part 2 (durable).** `event_dedupe/durable.py` keeps the same checks in SQLite, so claims survive a restart and two handlers racing for one payment pay once. A timeout after a charge is recorded as Unknown, never as failed. After 30 minutes, a sweep re-checks each Unknown payment with the gateway using the original payment key. If it finds no charge, it escalates once, queues one notification, and lets a named person resolve the payment with evidence. The evidence is not independently verified.
+**Part 2 (durable).** `event_dedupe/durable.py` keeps the same checks in SQLite, so claims survive a restart and two handlers racing for one payment pay once. A timeout after a charge is recorded as Unknown, never as failed. After 30 minutes by default (or the window from an attached escalation policy), a sweep re-checks each Unknown payment with the gateway using the original payment key. If it finds no charge, it escalates once, queues one notification, and lets a named person resolve the payment with evidence. The evidence is not independently verified.
 
 **Escalation policy (optional).** `event_dedupe/escalation_policy.py` adds versioned windows, a change trail, maker-checker and resolver authority. Attach a policy to the handler and the sweep takes each payment's window from it, each escalation records the policy evidence, and only a granted resolver who had no hand in the policy can close an escalated payment. Without a policy the sweep behaves as before. Run `python scripts/demo_governed_sweep.py` for a walkthrough.
 
