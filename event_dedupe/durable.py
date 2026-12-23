@@ -30,6 +30,13 @@ What this module models:
 8. Manual resolution. A named person can resolve an unknown payment as paid
    or failed, with evidence, and the decision is recorded.
 9. ``SweepRunner``: runs the sweep and the delivery on a timer in a thread.
+10. An optional governed escalation policy (``escalation_policy.py``). When a
+    policy is attached, the sweep takes its window from the policy instead of
+    a fixed 30 minutes: each payment is stamped with the policy in force when
+    it became unknown, the applied window is the shorter of that and the
+    current window, each escalation records the policy evidence, and manual
+    resolution needs a grant from someone who had no hand in the policy. With
+    no policy attached, everything above behaves exactly as before.
 
 It is still a lab model. SQLite stands in for a real durable store; the
 gateway and system of record are fakes so tests can count charges.
@@ -46,6 +53,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Union
+
+from event_dedupe.escalation_policy import (
+    EscalationDecision,
+    EscalationPolicy,
+    PolicyError,
+    get_release_hash,
+)
 
 Clock = Callable[[], datetime]
 
@@ -77,6 +91,9 @@ INVALID_EVENT = "invalid_event"
 SWEPT_PAID = "reconciled_by_sweep"
 ESCALATED_UNKNOWN = "unknown_past_threshold"
 
+# The window the sweep uses when no escalation policy is attached.
+DEFAULT_SWEEP_WINDOW = timedelta(minutes=30)
+
 # Notification states.
 NOTIFY_PENDING = "pending"
 NOTIFY_SENT = "sent"
@@ -106,6 +123,7 @@ CREATE TABLE IF NOT EXISTS seen_events (
     event_key  TEXT PRIMARY KEY,
     first_seen TEXT NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS payments (
     payment_key         TEXT PRIMARY KEY,
     supplier_id         TEXT NOT NULL,
@@ -117,6 +135,7 @@ CREATE TABLE IF NOT EXISTS payments (
     updated_at          TEXT NOT NULL,
     claimed_by_event_id TEXT
 );
+
 CREATE TABLE IF NOT EXISTS rejected_duplicates (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
     key              TEXT NOT NULL,
@@ -125,11 +144,13 @@ CREATE TABLE IF NOT EXISTS rejected_duplicates (
     rejected_at      TEXT NOT NULL,
     winning_event_id TEXT
 );
+
 CREATE TABLE IF NOT EXISTS escalations (
     payment_key  TEXT PRIMARY KEY,
     reason       TEXT NOT NULL,
     escalated_at TEXT NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS resolutions (
     payment_key TEXT PRIMARY KEY,
     resolution  TEXT NOT NULL,
@@ -137,6 +158,7 @@ CREATE TABLE IF NOT EXISTS resolutions (
     evidence    TEXT NOT NULL,
     resolved_at TEXT NOT NULL
 );
+
 CREATE TABLE IF NOT EXISTS notifications (
     payment_key TEXT PRIMARY KEY,
     status      TEXT NOT NULL,
@@ -145,6 +167,7 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at  TEXT NOT NULL,
     sent_at     TEXT
 );
+
 CREATE TRIGGER IF NOT EXISTS rejected_duplicates_no_update BEFORE UPDATE ON rejected_duplicates
 BEGIN SELECT RAISE(ABORT, 'rejected_duplicates is append-only: UPDATE refused'); END;
 CREATE TRIGGER IF NOT EXISTS rejected_duplicates_no_delete BEFORE DELETE ON rejected_duplicates
@@ -238,6 +261,17 @@ class DurableStore:
 
     def _now(self) -> str:
         return self._clock().isoformat()
+
+    def escalation_policy(
+        self, release_hash: Callable[[], str] = get_release_hash
+    ) -> EscalationPolicy:
+        """An escalation policy that shares this store's connection and clock.
+
+        Its tables are created in the same database file. Create one per
+        store (and so per thread): a SQLite connection belongs to the thread
+        that opened it. Attach it to a handler with ``policy=``.
+        """
+        return EscalationPolicy(self._conn, self._clock, release_hash)
 
     # -- events -------------------------------------------------------------
 
@@ -358,11 +392,21 @@ class DurableStore:
             if datetime.fromisoformat(str(row["updated_at"])) <= cutoff
         ]
 
-    def escalate(self, payment_key: str, reason: str) -> bool:
+    def escalate(
+        self,
+        payment_key: str,
+        reason: str,
+        *,
+        policy: Optional[EscalationPolicy] = None,
+        decision: Optional[EscalationDecision] = None,
+        release_hash: str = "unknown",
+    ) -> bool:
         """Atomic: True only the first time this payment is escalated.
 
         The escalation and its queued notification are written in one
-        transaction, so neither exists without the other.
+        transaction, so neither exists without the other. When a ``policy``
+        and its ``decision`` are given, the policy evidence is written in the
+        same transaction, so all three exist together or not at all.
         """
         self._conn.execute("BEGIN IMMEDIATE")
         try:
@@ -379,6 +423,8 @@ class DurableStore:
                     "VALUES (?, ?, 0, NULL, ?, NULL) ON CONFLICT(payment_key) DO NOTHING",
                     (payment_key, NOTIFY_PENDING, self._now()),
                 )
+                if policy is not None and decision is not None:
+                    policy.record_escalation_in_transaction(decision, reason, release_hash)
             self._conn.execute("COMMIT")
             return first
         except BaseException:
@@ -539,7 +585,6 @@ class DurableStore:
 # Fakes
 # ---------------------------------------------------------------------------
 
-
 @dataclass
 class Invoice:
     invoice_id: str
@@ -612,7 +657,6 @@ class IdempotentGateway:
 # Handler
 # ---------------------------------------------------------------------------
 
-
 def payment_key_for(supplier_id: str, invoice_id: str, intent: str) -> str:
     return f"payment:{supplier_id}:{invoice_id}:{intent}"
 
@@ -631,6 +675,7 @@ class DurablePaymentHandler:
     """Pays an invoice once, across redeliveries, re-publishes and restarts.
 
     Order of checks:
+
     1. Event key (source + event ID) in the durable store: redelivery.
     2. System of record: invoice exists, is unpaid, amount matches.
     3. Atomic claim on the payment key (supplier + invoice + intent).
@@ -643,6 +688,9 @@ class DurablePaymentHandler:
 
     ``sweep`` handles unknown payments that no redelivery has come back for,
     and ``resolve_unknown`` lets a named person close one by hand.
+
+    Pass ``policy=store.escalation_policy()`` to govern both. The policy must
+    come from the same store, so its writes join the store's transactions.
     """
 
     def __init__(
@@ -651,11 +699,19 @@ class DurablePaymentHandler:
         record: SystemOfRecord,
         gateway: IdempotentGateway,
         intent: str = "settle",
+        *,
+        policy: Optional[EscalationPolicy] = None,
     ) -> None:
+        if policy is not None and policy.connection is not store._conn:
+            raise ValueError(
+                "policy must come from store.escalation_policy() so that it "
+                "shares the store's connection"
+            )
         self._store = store
         self._record = record
         self._gateway = gateway
         self._intent = intent
+        self._policy = policy
 
     def handle(self, event: dict) -> str:
         event_id = event.get("id")
@@ -665,12 +721,10 @@ class DurablePaymentHandler:
         supplier_id = data.get("supplier_id")
         if not event_id or not invoice_id or not supplier_id:
             return INVALID_EVENT
-
         event_key = f"event:{source}:{event_id}"
         if not self._store.claim_event(event_key):
             self._store.log_rejection(event_key, DUPLICATE_EVENT, event_id)
             return DUPLICATE_EVENT
-
         invoice = self._record.get(invoice_id)
         if invoice is None or invoice.supplier_id != supplier_id:
             self._store.release_event(event_key)
@@ -680,9 +734,7 @@ class DurablePaymentHandler:
         if data.get("amount") is not None and data["amount"] != invoice.amount:
             self._store.release_event(event_key)
             return AMOUNT_MISMATCH
-
         key = payment_key_for(supplier_id, invoice_id, self._intent)
-
         if not self._store.claim_payment(
             key, supplier_id, invoice_id, self._intent, invoice.amount, event_id
         ):
@@ -710,31 +762,44 @@ class DurablePaymentHandler:
                     return self._lost_race(key, event_key, event_id)
             else:  # pragma: no cover - defensive
                 return self._lost_race(key, event_key, event_id)
-
         return self._pay(key, invoice, event_key)
 
     def sweep(
         self,
-        older_than: timedelta = timedelta(minutes=30),
+        older_than: Optional[timedelta] = None,
         on_escalate: Optional[Callable[[str], None]] = None,
     ) -> SweepResult:
         """Resolve or escalate unknown payments that nothing has come back for.
 
-        For each unknown payment older than ``older_than``:
+        For each unknown payment older than the window:
+
         - the gateway has a charge for its key: mark it paid (reason
           ``reconciled_by_sweep`` in the log). No charge is made.
         - the gateway has no record: leave it unknown and escalate it once.
           It is not marked failed, because "no record yet" is not proof that
           nothing was charged, and a later redelivery can still resolve it.
 
+        The window is ``older_than``, which defaults to 30 minutes. If an
+        escalation policy is attached, the window comes from the policy, one
+        per payment, and passing ``older_than`` is an error so that nobody has
+        to guess which of the two applied.
+
         Each escalation also queues one notification in the outbox; send them
         with ``deliver_notifications``. ``on_escalate(payment_key)`` is an
         optional immediate callback, called once per escalation, for callers
-        who do not use the outbox. Unknown payments younger than ``older_than``
+        who do not use the outbox. Unknown payments younger than the window
         are left alone.
         """
+        if self._policy is not None:
+            if older_than is not None:
+                raise ValueError(
+                    "an escalation policy is attached: the window comes from the "
+                    "policy, so do not pass older_than"
+                )
+            return self._sweep_governed(self._policy, on_escalate)
+        window = DEFAULT_SWEEP_WINDOW if older_than is None else older_than
         result = SweepResult()
-        stale_keys = {str(r["payment_key"]) for r in self._store.stale_unknowns(older_than)}
+        stale_keys = {str(r["payment_key"]) for r in self._store.stale_unknowns(window)}
         escalated_before = {e["payment_key"] for e in self._store.escalations()}
 
         for row in self._store.unknown_payments():
@@ -756,13 +821,67 @@ class DurablePaymentHandler:
                     on_escalate(key)
         return result
 
+    def _sweep_governed(
+        self,
+        policy: EscalationPolicy,
+        on_escalate: Optional[Callable[[str], None]],
+    ) -> SweepResult:
+        """The same sweep, with each payment's window taken from the policy.
+
+        Raises PolicyError if no policy has been approved yet. That is
+        deliberate: a sweep that quietly fell back to a fixed window would be
+        exactly the unreviewed rule the policy exists to prevent.
+        """
+        result = SweepResult()
+        escalated_before = {e["payment_key"] for e in self._store.escalations()}
+
+        for row in self._store.unknown_payments():
+            key = str(row["payment_key"])
+            since = datetime.fromisoformat(str(row["updated_at"]))
+            # Payments that went unknown before the policy existed, or whose
+            # entry could not be stamped, are stamped now. First record wins.
+            policy.record_entry(key, unknown_since=since)
+            decision = policy.evaluate(key, since=since)
+            if not decision.due:
+                result.not_stale.append(key)
+                continue
+            if self._gateway.lookup(key) is not None:
+                if self._store.transition(key, UNKNOWN, PAID_STATE):
+                    self._store.log_rejection(key, SWEPT_PAID, None, self._store.claimed_by(key))
+                    result.reconciled.append(key)
+                continue  # lost the race to a handler: nothing more to do
+            if key in escalated_before:
+                result.already_escalated.append(key)
+                continue
+            # Compute the release hash before the transaction opens, so no
+            # subprocess runs while the write lock is held.
+            release_hash = policy.release_hash()
+            if self._store.escalate(
+                key,
+                ESCALATED_UNKNOWN,
+                policy=policy,
+                decision=decision,
+                release_hash=release_hash,
+            ):
+                result.escalated.append(key)
+                if on_escalate is not None:
+                    on_escalate(key)
+        return result
+
     def resolve_unknown(self, payment_key: str, outcome: str, resolved_by: str, evidence: str) -> bool:
         """Let a named person close an unknown payment as ``paid`` or ``failed``.
 
         Mark it ``failed`` only after confirming outside this system that
         nothing was charged. A later redelivery will then retry it, and the
         gateway's idempotency key is the last line if that check was wrong.
+
+        With an escalation policy attached, the payment must already have been
+        escalated, the person must hold a resolver grant, and they must have
+        had no hand in the policy versions that applied to it. A refusal
+        raises, and nothing is changed.
         """
+        if self._policy is not None:
+            self._policy.authorize_resolver(payment_key, resolved_by)
         return self._store.resolve_unknown(payment_key, outcome, resolved_by, evidence)
 
     def _pay(self, key: str, invoice: Invoice, event_key: str) -> str:
@@ -776,9 +895,27 @@ class DurablePaymentHandler:
         except GatewayTimeout:
             self._store.transition(key, PENDING, UNKNOWN)
             self._store.release_event(event_key)
+            self._stamp_unknown_entry(key)
             return OUTCOME_UNKNOWN
         self._store.transition(key, PENDING, PAID_STATE)
         return PAID
+
+    def _stamp_unknown_entry(self, key: str) -> None:
+        """Record which policy was in force when this payment became unknown.
+
+        This runs after the state change and the event release, so bookkeeping
+        can never stop the payment from being recorded as unknown. If no policy
+        has been approved yet there is nothing to stamp; the governed sweep
+        stamps the payment later and raises, so the gap is not silent.
+        """
+        if self._policy is None:
+            return
+        details = self._store.payment_details(key)
+        since = datetime.fromisoformat(str(details["unknown_since"])) if details else None
+        try:
+            self._policy.record_entry(key, unknown_since=since)
+        except PolicyError:
+            pass
 
     def _lost_race(self, key: str, event_key: str, event_id: str) -> str:
         self._store.log_rejection(key, IN_FLIGHT, event_id, self._store.claimed_by(key))
@@ -789,7 +926,6 @@ class DurablePaymentHandler:
 # ---------------------------------------------------------------------------
 # Notifications and the timer
 # ---------------------------------------------------------------------------
-
 
 def deliver_notifications(
     store: DurableStore,
@@ -872,6 +1008,11 @@ class SweepRunner:
     because a SQLite connection belongs to the thread that opened it. An error
     in one tick is recorded in ``last_error`` and the loop carries on.
 
+    With ``use_policy=True`` the thread builds its own escalation policy on its
+    own connection and the window comes from the policy; ``older_than`` must
+    then be left out. The policy itself (its approved versions) lives in the
+    database file, so it only has to be set up once, from any connection.
+
     This is an in-process timer for the lab. It is not a deployed scheduler:
     if the process stops, so does the sweeping.
     """
@@ -883,21 +1024,29 @@ class SweepRunner:
         gateway: IdempotentGateway,
         *,
         interval: float = 60.0,
-        older_than: timedelta = timedelta(minutes=30),
+        older_than: Optional[timedelta] = None,
         sender: Optional[Callable[[Dict[str, object]], None]] = None,
         clock: Clock = utc_now,
         max_attempts: int = 5,
         intent: str = "settle",
+        use_policy: bool = False,
+        release_hash: Callable[[], str] = get_release_hash,
     ) -> None:
+        if use_policy and older_than is not None:
+            raise ValueError(
+                "use_policy=True takes the window from the policy: do not pass older_than"
+            )
         self._db_path = db_path
         self._record = record
         self._gateway = gateway
         self._interval = interval
-        self._older_than = older_than
+        self._older_than = DEFAULT_SWEEP_WINDOW if older_than is None else older_than
         self._sender = sender
         self._clock = clock
         self._max_attempts = max_attempts
         self._intent = intent
+        self._use_policy = use_policy
+        self._release_hash = release_hash
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.ticks = 0
@@ -927,10 +1076,20 @@ class SweepRunner:
             self.last_error = repr(exc)
             return
         try:
-            handler = DurablePaymentHandler(store, self._record, self._gateway, self._intent)
+            try:
+                policy = store.escalation_policy(self._release_hash) if self._use_policy else None
+                handler = DurablePaymentHandler(
+                    store, self._record, self._gateway, self._intent, policy=policy
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = repr(exc)
+                return
             while not self._stop.is_set():
                 try:
-                    self.last_result = handler.sweep(self._older_than)
+                    if policy is not None:
+                        self.last_result = handler.sweep()
+                    else:
+                        self.last_result = handler.sweep(self._older_than)
                     if self._sender is not None:
                         deliver_notifications(store, self._sender, self._max_attempts)
                     self.ticks += 1

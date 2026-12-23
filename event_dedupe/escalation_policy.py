@@ -1,8 +1,7 @@
 """Versioned escalation policy with a change trail and maker-checker.
 
-Additive module: it does not modify durable.py. It keeps its own SQLite
-tables, keyed by payment_key, so the existing sweep and its tests are
-untouched until the integration step.
+The durable sweep (durable.py) uses this module when a policy is attached to
+the handler. Without a policy the sweep behaves exactly as before.
 
 What it covers
 --------------
@@ -29,8 +28,9 @@ Limits (lab, not production)
   guard, not tamper-proofing. Someone with file access can still edit.
 - Identities are plain strings passed by the caller. Nothing here
   authenticates who is calling.
-- The release hash is whatever get_release_hash() returns (git HEAD by
-  default); it records the code, not the deployed environment.
+- The release hash is whatever get_release_hash() returns (git HEAD of the
+  process's working directory by default); it records the code, not the
+  deployed environment.
 """
 
 from __future__ import annotations
@@ -193,6 +193,15 @@ class EscalationPolicy:
         self._release_hash = release_hash
         self._init_schema()
 
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The connection this policy reads and writes through."""
+        return self._conn
+
+    def release_hash(self) -> str:
+        """The release hash that would be recorded on an escalation now."""
+        return self._release_hash()
+
     # ---------------------------------------------------------------- schema
     def _init_schema(self) -> None:
         with self._conn:
@@ -320,8 +329,16 @@ class EscalationPolicy:
         return int(row[0]), int(row[1]), _parse(row[2])
 
     # ----------------------------------------------------------- decisions
-    def evaluate(self, payment_key: str) -> EscalationDecision:
-        entry_version, entry_window, since = self._entry(payment_key)
+    def evaluate(self, payment_key: str,
+                 since: Optional[datetime] = None) -> EscalationDecision:
+        """Decide whether a waiting payment is due.
+
+        ``since`` overrides the time the age is measured from. The durable
+        sweep passes the payment's own last status change, so the policy and
+        the sweep agree on how old an Unknown payment is.
+        """
+        entry_version, entry_window, entered = self._entry(payment_key)
+        since = since if since is not None else entered
         policy = self.current()
         applied = min(entry_window, policy.window_minutes)
         due = self._clock() - since >= timedelta(minutes=applied)
@@ -339,29 +356,50 @@ class EscalationPolicy:
                 out.append(d)
         return out
 
-    def record_escalation(self, decision: EscalationDecision,
-                          reason: str = "ESCALATED_UNKNOWN") -> EscalationRecord:
+    def _build_record(self, decision: EscalationDecision, reason: str,
+                      release_hash: str) -> EscalationRecord:
         if not decision.due:
             raise PolicyError(f"{decision.payment_key} is not due for escalation")
         if self.escalation(decision.payment_key) is not None:
             raise PolicyError(f"{decision.payment_key} already escalated")
-        rec = EscalationRecord(
+        return EscalationRecord(
             decision.payment_key, _clean(reason, "reason"),
             decision.entry_policy_version, decision.entry_window_minutes,
             decision.sweep_policy_version, decision.sweep_window_minutes,
-            decision.applied_window_minutes, self._release_hash(), self._clock(),
+            decision.applied_window_minutes, release_hash, self._clock(),
         )
+
+    def _insert_escalation(self, rec: EscalationRecord) -> None:
+        self._conn.execute(
+            "INSERT INTO governed_escalations (payment_key, reason, "
+            "entry_policy_version, entry_window_minutes, sweep_policy_version, "
+            "sweep_window_minutes, applied_window_minutes, release_hash, "
+            "escalated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (rec.payment_key, rec.reason, rec.entry_policy_version,
+             rec.entry_window_minutes, rec.sweep_policy_version,
+             rec.sweep_window_minutes, rec.applied_window_minutes,
+             rec.release_hash, _iso(rec.escalated_at)),
+        )
+
+    def record_escalation(self, decision: EscalationDecision,
+                          reason: str = "unknown_past_threshold") -> EscalationRecord:
+        rec = self._build_record(decision, reason, self._release_hash())
         with self._conn:
-            self._conn.execute(
-                "INSERT INTO governed_escalations (payment_key, reason, "
-                "entry_policy_version, entry_window_minutes, sweep_policy_version, "
-                "sweep_window_minutes, applied_window_minutes, release_hash, "
-                "escalated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (rec.payment_key, rec.reason, rec.entry_policy_version,
-                 rec.entry_window_minutes, rec.sweep_policy_version,
-                 rec.sweep_window_minutes, rec.applied_window_minutes,
-                 rec.release_hash, _iso(rec.escalated_at)),
-            )
+            self._insert_escalation(rec)
+        return rec
+
+    def record_escalation_in_transaction(self, decision: EscalationDecision,
+                                         reason: str,
+                                         release_hash: str) -> EscalationRecord:
+        """Write the escalation inside a transaction the caller already opened.
+
+        It never commits or rolls back. The durable store calls it between its
+        own BEGIN and COMMIT so the escalation, its notification and this
+        policy evidence are written together or not at all. The caller passes
+        the release hash in, so no subprocess runs while the write lock is held.
+        """
+        rec = self._build_record(decision, reason, release_hash)
+        self._insert_escalation(rec)
         return rec
 
     def escalation(self, payment_key: str) -> Optional[EscalationRecord]:
@@ -390,7 +428,7 @@ class EscalationPolicy:
     def authorize_resolver(self, payment_key: str, resolver: str) -> None:
         """Raise unless resolver may resolve this escalation.
 
-        Call this before durable.resolve_unknown(). It checks the grant and
+        Call this before durable resolve_unknown(). It checks the grant and
         that the resolver had no hand in the policy versions applied.
         """
         resolver = _clean(resolver, "resolver")

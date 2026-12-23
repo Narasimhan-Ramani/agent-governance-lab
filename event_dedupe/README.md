@@ -64,10 +64,11 @@ the current folder on `sys.path`, which is what lets the tests do `from event_de
 
 | Goal | Command | Expect |
 |---|---|---|
-| Run every test in the repo | `python -m pytest -v` | `95 passed` at the time of writing: 38 earlier tests, the 36 for Part 2 and the 21 for the escalation policy |
+| Run every test in the repo | `python -m pytest -v` | `116 passed` at the time of writing: 38 earlier tests, the 36 for Part 2, the 21 for the escalation policy and the 21 for the policy wired into the sweep |
 | Run only Part 1 tests | `python -m pytest event_dedupe/test_event_dedupe.py -v` | 10 tests pass |
 | Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `36 passed` |
 | Run only the escalation policy tests | `python -m pytest tests/test_escalation_policy.py -v` | `21 passed` |
+| Run only the policy-in-the-sweep tests | `python -m pytest tests/test_durable_with_policy.py -v` | `21 passed` |
 | Watch Part 2 work, step by step | `python -m event_dedupe.demo_durable` | ends with `OK: five invoices charged once each; the unresolved timeout was escalated, notified once, closed by a named person, then paid once.` |
 
 ---
@@ -134,7 +135,8 @@ Part 2 covers all five.
 | `event_dedupe/test_event_dedupe.py` | The 10 tests for Part 1 |
 | `tests/test_event_dedupe_durable.py` | The 36 tests for Part 2 |
 | `tests/test_escalation_policy.py` | The 21 tests for the escalation policy |
-| `event_dedupe/escalation_policy.py` | Versioned windows, change trail, maker-checker. Standalone: the sweep does not call it yet |
+| `tests/test_durable_with_policy.py` | The 21 tests for the policy wired into the sweep |
+| `event_dedupe/escalation_policy.py` | Versioned windows, change trail, maker-checker. Optional: attach it to the handler with `policy=` |
 | `event_dedupe/README.md` | This file |
 
 Keep exactly one copy of `test_event_dedupe_durable.py`, in `tests/`. A second copy would run twice and change every total in this README.
@@ -727,7 +729,7 @@ start clean. Avoid putting a database you keep inside a folder that a cloud-sync
 
 ## Escalation policy: versioned windows, change trail, maker-checker
 
-**Status:** standalone module (`event_dedupe/escalation_policy.py`) with its own tests (`tests/test_escalation_policy.py`, 21 tests). The sweep in `durable.py` does **not** call it yet. The sweep still uses its fixed 30-minute default, and its escalation records hold only the payment key, a reason and a timestamp.
+**Status:** optional and off by default. Create a policy with `store.escalation_policy()`, seed it, and pass it to the handler: `DurablePaymentHandler(store, record, gateway, policy=policy)`. With a policy attached, the sweep takes each payment's window from the policy, every escalation records the policy evidence, and `resolve_unknown` needs a resolver grant. Without a policy, the sweep keeps its fixed 30-minute default and its escalation records hold only the payment key, a reason and a timestamp. Tests: `tests/test_escalation_policy.py` (21, the module) and `tests/test_durable_with_policy.py` (21, the module wired into the sweep). Run `python scripts/demo_governed_sweep.py` for an end-to-end walkthrough.
 
 What the module adds:
 
@@ -822,7 +824,7 @@ This is the design, not something the lab tests against real services.
 - **Not a security or compliance control by itself.** It shows where the checks sit. It is not evidence for any audit standard.
 
 ---
-- The escalation policy is a standalone module; the sweep does not call it yet.
+- The escalation policy is optional and off by default. Identities are plain strings that nothing authenticates, and the release hash is read from `git` in the process's working directory.
 
 ## Credits
 
