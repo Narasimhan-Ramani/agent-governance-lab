@@ -853,7 +853,7 @@ Keep contributions:
 
 ## Repository
 
-This experiment is part of the ../README.md.
+This experiment is part of [Agent Governance Lab](https://github.com/Narasimhan-Ramani/agent-governance-lab).
 
 The repository explores small, reproducible controls for governable AI-agent systems.
 
