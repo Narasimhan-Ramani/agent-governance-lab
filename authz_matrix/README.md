@@ -353,7 +353,7 @@ The service:
 
 Turns the authority matrix into executable tests.
 
-The current project contains **11 transaction-authorization tests**.
+The current project contains **23 tests** in `tests/test_authz_matrix.py`: 11 for the original matrix, 6 for stale approval and 6 for idempotent retry. Every test is listed in TESTS.md.
 
 ---
 
@@ -707,7 +707,7 @@ service returns the original result and refunds once.
 |---|---|
 | Same key, same request, sent twice | allow, then **replay** (one refund) |
 | Same key, different request | deny |
-| No key, same ₹50 sent twice | both allowed (the gap the key closes) |
+| No key, same £50 sent twice | both allowed (the gap the key closes) |
 
 ### Outcomes
 
@@ -727,6 +727,9 @@ persistence of idempotency keys. This lab keeps both in memory, in one process.
 > **Status:** the first two are built (stale approval and idempotent retry, 6 tests each). Only the third, concurrent channels, is still open.
 
 ### Stale approval (built)
+
+<!-- status:stale-design -->
+> **Note:** built differently from this sketch. The request carries `approved_at_refunded`, the refunded total when the approval was given, instead of a version number. See the section Cases added from reader suggestions above.
 
 Store:
 
