@@ -10,7 +10,7 @@ Credit: Angelena Magoula, whose point that relaxing a threshold should not give 
 
 A payment goes Unknown at minute 0 under a 30-minute window. At minute 5 the window is tightened to 10. At minute 12 it is loosened to 60. The sweep runs at minute 15.
 
-The rule in `event_dedupe/escalation_policy.py` applies the shorter of the entry window and the current window. Here that is min(30, 60) = 30, so the payment is not due. The 10 that was in force between minutes 5 and 12 is lost.
+The rule that `event_dedupe/escalation_policy.py` applied until 31 December was the shorter of the entry window and the current window. Here that is min(30, 60) = 30, so the payment is not due. The 10 that was in force between minutes 5 and 12 is lost.
 
 The alternative keeps the strictest window in force at any time since the payment entered Unknown: min(30, 10, 60) = 10, so the payment escalates.
 
@@ -40,7 +40,7 @@ Every test in the repository is listed in [TESTS.md](../../TESTS.md).
 
 ## Limits
 
-- A standalone model of the rule. `escalation_policy.py` still uses entry/current and is not changed here.
+- A standalone model. `event_dedupe/escalation_policy.py` now applies the same strictest-since-entry rule, and a test checks that the two agree.
 - It models one Unknown episode per payment. The durable store can have several.
 
 ---

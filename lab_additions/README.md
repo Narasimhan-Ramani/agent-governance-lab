@@ -3,7 +3,7 @@
 
 # Lab additions
 
-Six small experiments, each from a question a reader asked. Each folder is standalone, in memory and has its own README and tests. None is wired into `event_dedupe` yet.
+Six small experiments, each from a question a reader asked. Each folder is standalone, in memory and has its own README and tests. Only the rule in `window_history` is also in `event_dedupe`; the other five are not wired in yet.
 
 | Folder | Question | Tests | Credit |
 |---|---|---|---|
@@ -25,7 +25,7 @@ Every test case is listed in [TESTS.md](../TESTS.md).
 ## Limits
 
 - The identity provider in `identity_assertions` is a fake HMAC signer. It shows where identity is checked, not how Entra or any real identity provider behaves.
-- `window_history` models a rule. `event_dedupe/escalation_policy.py` still applies the shorter of the entry and current windows.
+- `window_history` models a rule. `event_dedupe/escalation_policy.py` now applies the same strictest-since-entry rule, and `tests/test_escalation_policy.py` checks that the two agree.
 - No test here touches a real message broker, sanctions list or payment gateway.
 
 ## Related
