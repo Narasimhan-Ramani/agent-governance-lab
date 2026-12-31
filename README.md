@@ -697,7 +697,3 @@ This is an independent open-source project. It is not an official Microsoft, MCP
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-## Lab additions
-
-Six standalone experiments from reader feedback, in `lab_additions/`: verified identity assertions, window history, event ordering, screening handoff status, argument-bound approvals and a docs-drift check. 39 tests, SQLite-free lab models. See lab_additions/README.md.
