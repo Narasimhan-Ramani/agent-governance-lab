@@ -1,4 +1,4 @@
-﻿"""Walk through the escalation policy scenarios and print the evidence.
+"""Walk through the escalation policy scenarios and print the evidence.
 
 Run from the repo root:  python scripts/demo_escalation_policy.py
 In-memory SQLite and a fake clock: nothing is written to disk.
