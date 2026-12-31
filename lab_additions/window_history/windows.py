@@ -39,3 +39,4 @@ def applied_window_strictest_since_entry(history, entered_at, sweep_at) -> int:
 
 def should_escalate(rule, history, entered_at, sweep_at) -> bool:
     return sweep_at - entered_at >= timedelta(minutes=rule(history, entered_at, sweep_at))
+
