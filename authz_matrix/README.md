@@ -43,11 +43,11 @@ This lab turns that distinction into executable Python tests.
 - [Important production gaps](#important-production-gaps)
 - [Security boundary](#security-boundary)
 - [Threats the matrix currently exercises](#threats-the-matrix-currently-exercises)
+- [Cases added from reader suggestions](#cases-added-from-reader-suggestions)
 - [Suggested next experiments](#suggested-next-experiments)
 - [Design takeaway](#design-takeaway)
 - [Contributing](#contributing)
 - [Repository](#repository)
-- [Cases added from reader suggestions](#cases-added-from-reader-suggestions)
 
 ## Why this matters
 
@@ -555,6 +555,9 @@ A retry after a timeout must not create a second refund.
 
 A production service should accept a stable idempotency key and return the original result when the same operation is retried.
 
+<!-- status:idempotency -->
+> **Status:** the lab now covers this with an idempotency key in its in-memory ledger. A retry with the key refunds once and returns the original result, and the same key with a different request is denied. See [Cases added from reader suggestions](#cases-added-from-reader-suggestions). The key store is not durable or atomic. [Event Dedupe](../event_dedupe/README.md) shows the durable version of the same problem.
+
 ### Atomic authorization and state change
 
 This lab evaluates and records state in one process.
@@ -573,6 +576,9 @@ The authorization check and reservation/update need transaction-safe semantics.
 ### Stale approvals
 
 An approval can be correct when granted and wrong when executed.
+
+<!-- status:stale-approval -->
+> **Status:** built. The request carries the refunded total at approval time, and a changed order returns `reapprove` instead of allowing the refund. See [Cases added from reader suggestions](#cases-added-from-reader-suggestions).
 
 For example:
 
@@ -661,9 +667,6 @@ The test suite currently demonstrates protection against:
 Future versions could add:
 
 - Approval expiry
-- Stale approval state
-- Duplicate requests
-- Idempotency keys
 - Concurrent refund races
 - Per-customer daily limits
 - Risk-tiered approval
@@ -673,11 +676,57 @@ Future versions could add:
 - Currency and regional policy
 - Compensating actions
 
+Built since this list was written (see [Cases added from reader suggestions](#cases-added-from-reader-suggestions)): stale approval state, duplicate requests and idempotency keys.
+
+---
+
+## Cases added from reader suggestions
+
+These two cases were suggested in the comments on the original post.
+
+### Stale approval (suggested by Rakshitha G)
+
+An approval can be valid when given and wrong by the time the agent executes.
+The request carries `approved_at_refunded`, the refunded total on the order when
+the approval was given. If the order has changed since, the service returns
+`reapprove` instead of `deny`, and changes nothing.
+
+| Approved when refunded total was | Refunded total at execution | Result |
+|---|---|---|
+| 0 | 0 | allow |
+| 0 | 300 | **reapprove** (approval is stale) |
+| 300 (new approval, covers 300 + 500) | 300 | allow |
+
+### Idempotent retry (suggested by Dishant Sharma)
+
+If the agent times out and retries the same refund, a cumulative limit alone does
+not stop it while the total stays under the limit. With an `idempotency_key`, the
+service returns the original result and refunds once.
+
+| Request | Result |
+|---|---|
+| Same key, same request, sent twice | allow, then **replay** (one refund) |
+| Same key, different request | deny |
+| No key, same ₹50 sent twice | both allowed (the gap the key closes) |
+
+### Outcomes
+
+`Decision.outcome` is one of `allow`, `deny`, `reapprove` or `replay`. A test that
+only asserts "denied" cannot tell these apart.
+
+### Still not covered
+
+Concurrent requests (two callers passing against the same remaining balance) and
+persistence of idempotency keys. This lab keeps both in memory, in one process.
+
 ---
 
 ## Suggested next experiments
 
-### Experiment 1: Stale approval
+<!-- status:next -->
+> **Status:** the first two are built (stale approval and idempotent retry, 6 tests each). Only the third, concurrent channels, is still open.
+
+### Stale approval (built)
 
 Store:
 
@@ -699,7 +748,7 @@ DENY / RE-APPROVE
 
 even though the customer and amount still match.
 
-### Experiment 2: Idempotent retry
+### Idempotent retry (built)
 
 Send the same refund twice with:
 
@@ -720,7 +769,7 @@ not:
 two refunds
 ```
 
-### Experiment 3: Concurrent channels
+### Concurrent channels (not built)
 
 Submit the same refund simultaneously from:
 
@@ -811,44 +860,6 @@ The repository explores small, reproducible controls for governable AI-agent sys
 The broader principle behind the lab is:
 
 > **Agents can reason about what to do. Deterministic controls still decide what they are allowed to change.**
-## Cases added from reader suggestions
-
-These two cases were suggested in the comments on the original post.
-
-### Stale approval (suggested by Rakshitha G)
-
-An approval can be valid when given and wrong by the time the agent executes.
-The request carries `approved_at_refunded`, the refunded total on the order when
-the approval was given. If the order has changed since, the service returns
-`reapprove` instead of `deny`, and changes nothing.
-
-| Approved when refunded total was | Refunded total at execution | Result |
-|---|---|---|
-| 0 | 0 | allow |
-| 0 | 300 | **reapprove** (approval is stale) |
-| 300 (new approval, covers 300 + 500) | 300 | allow |
-
-### Idempotent retry (suggested by Dishant Sharma)
-
-If the agent times out and retries the same refund, a cumulative limit alone does
-not stop it while the total stays under the limit. With an `idempotency_key`, the
-service returns the original result and refunds once.
-
-| Request | Result |
-|---|---|
-| Same key, same request, sent twice | allow, then **replay** (one refund) |
-| Same key, different request | deny |
-| No key, same ₹50 sent twice | both allowed (the gap the key closes) |
-
-### Outcomes
-
-`Decision.outcome` is one of `allow`, `deny`, `reapprove` or `replay`. A test that
-only asserts "denied" cannot tell these apart.
-
-### Still not covered
-
-Concurrent requests (two callers passing against the same remaining balance) and
-persistence of idempotency keys. This lab keeps both in memory, in one process.
 
 ---
 
