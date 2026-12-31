@@ -10,6 +10,7 @@ Each experiment is small, runnable and makes one defensible claim. Together they
 | **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | `mcp_catalogue_diff/` |
 | **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | `authz_matrix/` |
 | **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | `event_dedupe/` |
+| **Lab additions** | Six follow-ups from reader questions: does identity come from a verified assertion, does an approval cover every argument, and does a missing check stop the chain? | `lab_additions/` |
 
 Each experiment folder has its own README with the scenario, the test cases and the limits of the model.
 
@@ -69,6 +70,7 @@ agent-governance-lab/
 ├── fixtures/                # Sample catalogues for MCP Catalogue Diff
 ├── authz_matrix/            # Experiment 2: tool permission vs transaction authority
 ├── event_dedupe/            # Experiment 3: same event twice -> one payment
+├── lab_additions/           # Experiment 4: six follow-ups from reader feedback
 ├── scripts/                 # Demo and check scripts
 └── tests/
 ```
@@ -109,6 +111,9 @@ python -m pytest event_dedupe tests/test_event_dedupe_durable.py tests/test_esca
 
 # MCP catalogue diff
 python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json
+
+# lab_additions: the six follow-up experiments
+python -m pytest lab_additions -v
 ```
 
 To run every check and save the evidence (PowerShell):
@@ -520,6 +525,27 @@ Test case suggested by Gautam Kumar. See `event_dedupe/README.md` for the full t
 
 **Escalation policy (optional).** `event_dedupe/escalation_policy.py` adds versioned windows, a change trail, maker-checker and resolver authority. Attach a policy to the handler and the sweep takes each payment's window from it, each escalation records the policy evidence, and only a granted resolver who had no hand in the policy can close an escalated payment. Without a policy the sweep behaves as before. Run `python scripts/demo_governed_sweep.py` for a walkthrough.
 
+## Experiment 4: Lab additions
+
+**Six follow-ups, each from a question a reader asked.** Each folder is standalone and in memory, with its own tests. None is wired into Event Dedupe yet.
+
+| Folder | What the tests show |
+|---|---|
+| `identity_assertions/` | Proposer, approver and resolver come from signed, short-lived, single-use assertions. A typed name, a forged or edited token, an expired assertion and the wrong role are all refused. |
+| `window_history/` | The 30 -> 10 -> 60 case: the entry/current rule applies 30 and does not escalate. Using the strictest window since entry keeps the 10. |
+| `event_ordering/` | Shipped arriving before Created is parked, not applied, and drains in order once the gap fills. |
+| `handoff_status/` | A timeout is Unknown and no answer is Not checked. Neither passes as clear, and nor does a clear against an old list or for a different name. |
+| `approval_binding/` | An approval binds a hash of every argument. The same invoice with a different amount or payee is refused, and an approval cannot be used twice. |
+| `docs_drift/` | Fails a CI run when Markdown names a function that no longer exists in the code. |
+
+```bash
+python -m pytest lab_additions -v
+```
+
+The identity provider is a fake HMAC signer, so it shows where identity is checked, not how Entra or any real IdP behaves. `window_history` models the rule; `escalation_policy.py` still uses entry/current. No test here touches a real broker, sanctions list or payment gateway.
+
+Questions from Vinoth K, Stephanie Hills, Angelena Magoula, Dr Srinivas Padmanabhuni, Parul Mohan, Bhhavin Pandya, Shivam Pant and Himanshu Joshi. See `lab_additions/README.md`.
+
 ## CI integration
 
 The repository includes `.github/workflows/test.yml`, which runs on pushes and pull requests.
@@ -671,3 +697,7 @@ This is an independent open-source project. It is not an official Microsoft, MCP
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## Lab additions
+
+Six standalone experiments from reader feedback, in `lab_additions/`: verified identity assertions, window history, event ordering, screening handoff status, argument-bound approvals and a docs-drift check. 39 tests, SQLite-free lab models. See lab_additions/README.md.

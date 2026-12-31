@@ -64,7 +64,7 @@ the current folder on `sys.path`, which is what lets the tests do `from event_de
 
 | Goal | Command | Expect |
 |---|---|---|
-| Run every test in the repo | `python -m pytest -v` | `116 passed` at the time of writing: 38 earlier tests, the 36 for Part 2, the 21 for the escalation policy and the 21 for the policy wired into the sweep |
+| Run every test in the repo | `python -m pytest -v` | `155 passed` at the time of writing: 38 earlier tests, the 36 for Part 2, the 21 for the escalation policy, the 21 for the policy wired into the sweep and the 39 in `lab_additions/` |
 | Run only Part 1 tests | `python -m pytest event_dedupe/test_event_dedupe.py -v` | 10 tests pass |
 | Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `36 passed` |
 | Run only the escalation policy tests | `python -m pytest tests/test_escalation_policy.py -v` | `21 passed` |
