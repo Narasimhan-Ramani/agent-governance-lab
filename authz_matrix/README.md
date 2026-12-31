@@ -359,8 +359,19 @@ The current project contains **23 tests** in `tests/test_authz_matrix.py`: 11 fo
 
 ## Decision flow
 
+<!-- flow:v2 -->
+
 ```text
 Refund request
+      │
+      ▼
+Idempotency key already seen?
+      │
+      ├── Yes, different request → DENY
+      ├── Yes, same request → REPLAY the first decision (no new state change)
+      │
+      ▼
+(new request: evaluate the policy)
       │
       ▼
 On-behalf-of identity present?
@@ -383,6 +394,11 @@ Amount > 0?
       ├── No → DENY
       │
       ▼
+Approval present, and the order changed since it was given?
+      │
+      ├── Yes → REAPPROVE (no state change)
+      │
+      ▼
 Current + requested refund <= order total?
       │
       ├── No → DENY
@@ -393,13 +409,15 @@ Cumulative amount <= self-service limit?
       ├── Yes → ALLOW
       │
       ▼
-Approval covers full cumulative amount?
+Approval covers the full cumulative amount?
       │
       ├── No → DENY
       │
       ▼
      ALLOW
 ```
+
+A request with an idempotency key is checked against earlier requests before any policy runs. A retry of the same request returns the first decision as `replay`. The same key with a different request is denied. Every new request is evaluated in the order shown, and the stale-approval check comes after the ownership and amount checks, so a stale approval on someone else's order is still a plain deny.
 
 The sequence matters because authorization uses the current business state, not merely the model's intention.
 
