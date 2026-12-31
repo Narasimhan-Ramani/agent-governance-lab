@@ -757,10 +757,11 @@ python -m pytest tests/test_escalation_policy.py -v
 Limits:
 
 - SQLite and fake services. Not tested on Azure or against a real gateway.
-- Identities are plain strings that nothing authenticates.
+- Identities are plain strings that nothing authenticates. Signed, short-lived assertions are modelled separately in `lab_additions/identity_assertions/`, not wired in here.
 - The append-only triggers are a guard against normal SQL. They are not tamper-proofing.
 - The release hash records the code, not the deployed environment.
 - Not yet built: amount or period tiers, cumulative counterparty exposure, separate alert timing, and a finance view.
+- The applied window is min(entry, current), so 30 -> 10 -> 60 before a sweep applies 30 and the 10 is lost. `lab_additions/window_history/` models a strictest-since-entry rule; this module does not use it yet.
 
 Design points came from comments on the earlier posts: Angelena Magoula (asymmetric in-flight rule, maker-checker, audit fields), Mann Limbachiya (immediate flag versus sweep), Gautam Kumar (finance visibility) and Pankaj Ikhar (reconcile past a threshold).
 
