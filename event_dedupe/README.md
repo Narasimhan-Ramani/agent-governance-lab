@@ -69,8 +69,8 @@ the current folder on `sys.path`, which is what lets the tests do `from event_de
 | Run every test in the repo | `python -m pytest -v` | `155 passed` at the time of writing: 38 earlier tests, the 36 for Part 2, the 21 for the escalation policy, the 21 for the policy wired into the sweep and the 39 in `lab_additions/` |
 | Run only Part 1 tests | `python -m pytest event_dedupe/test_event_dedupe.py -v` | 10 tests pass |
 | Run only Part 2 tests | `python -m pytest tests/test_event_dedupe_durable.py -v` | `36 passed` |
-| Run only the escalation policy tests | `python -m pytest tests/test_escalation_policy.py -v` | `21 passed` |
-| Run only the policy-in-the-sweep tests | `python -m pytest tests/test_durable_with_policy.py -v` | `21 passed` |
+| Run only the escalation policy tests | `python -m pytest tests/test_escalation_policy.py -v` | `30 passed` |
+| Run only the policy-in-the-sweep tests | `python -m pytest tests/test_durable_with_policy.py -v` | `24 passed` |
 | Watch Part 2 work, step by step | `python -m event_dedupe.demo_durable` | ends with `OK: five invoices charged once each; the unresolved timeout was escalated, notified once, closed by a named person, then paid once.` |
 
 ---
@@ -136,8 +136,8 @@ Part 2 covers all five.
 | `event_dedupe/demo_durable.py` | One-command walkthrough of Part 2 against a real SQLite file |
 | `event_dedupe/test_event_dedupe.py` | The 10 tests for Part 1 |
 | `tests/test_event_dedupe_durable.py` | The 36 tests for Part 2 |
-| `tests/test_escalation_policy.py` | The 21 tests for the escalation policy |
-| `tests/test_durable_with_policy.py` | The 21 tests for the policy wired into the sweep |
+| `tests/test_escalation_policy.py` | The 30 tests for the escalation policy |
+| `tests/test_durable_with_policy.py` | The 24 tests for the policy wired into the sweep |
 | `event_dedupe/escalation_policy.py` | Versioned windows, change trail, maker-checker. Optional: attach it to the handler with `policy=` |
 | `event_dedupe/README.md` | This file |
 
@@ -731,7 +731,7 @@ start clean. Avoid putting a database you keep inside a folder that a cloud-sync
 
 ## Escalation policy: versioned windows, change trail, maker-checker
 
-**Status:** optional and off by default. Create a policy with `store.escalation_policy()`, seed it, and pass it to the handler: `DurablePaymentHandler(store, record, gateway, policy=policy)`. With a policy attached, the sweep takes each payment's window from the policy, every escalation records the policy evidence, and `resolve_unknown` needs a resolver grant. Without a policy, the sweep keeps its fixed 30-minute default and its escalation records hold only the payment key, a reason and a timestamp. Tests: `tests/test_escalation_policy.py` (21, the module) and `tests/test_durable_with_policy.py` (21, the module wired into the sweep). Run `python scripts/demo_governed_sweep.py` for an end-to-end walkthrough.
+**Status:** optional and off by default. Create a policy with `store.escalation_policy()`, seed it, and pass it to the handler: `DurablePaymentHandler(store, record, gateway, policy=policy)`. With a policy attached, the sweep takes each payment's window from the policy, every escalation records the policy evidence, and `resolve_unknown` needs a resolver grant. Without a policy, the sweep keeps its fixed 30-minute default and its escalation records hold only the payment key, a reason and a timestamp. Tests: `tests/test_escalation_policy.py` (30, the module) and `tests/test_durable_with_policy.py` (24, the module wired into the sweep). Run `python scripts/demo_governed_sweep.py` for an end-to-end walkthrough.
 
 What the module adds:
 
@@ -739,8 +739,8 @@ What the module adds:
 |---|---|
 | Versioned policy | Each approved window change is a new, append-only version |
 | Entry stamp | A payment records the policy version and window in force when it first became Unknown. The first record wins |
-| Applied window | The shorter of the entry window and the current window. Tightening reaches payments already waiting, and loosening only affects new ones |
-| Escalation evidence | Entry window, sweep window, applied window, both policy versions, release hash and time of decision. One escalation per payment |
+| Applied window | The strictest window in force at any time since the payment first became Unknown: the window it was stamped with and every policy version approved after that. Tightening reaches payments already waiting, and loosening never gives an existing payment more time, even if a tightening was reversed before the next sweep |
+| Escalation evidence | Entry window, sweep window, applied window, both policy versions, the policy version that set the applied window, release hash and time of decision. One escalation per payment |
 | Maker-checker | A policy change needs a proposer and a different approver. Even the first policy needs two people |
 | Resolver authority | Resolvers need a grant from someone else. Anyone who proposed or approved a policy version applied to an escalation cannot resolve it |
 
@@ -828,6 +828,7 @@ This is the design, not something the lab tests against real services.
 
 ---
 - The escalation policy is optional and off by default. Identities are plain strings that nothing authenticates, and the release hash is read from `git` in the process's working directory.
+- Windows are counted from the first time a payment went Unknown, even if it goes Unknown again. A tightening that is reversed before the next sweep still applies, so a mistaken tightening can make some waiting payments escalate earlier than before. That is the fail-safe direction, and it is a rule to know about, not a bug.
 
 ## Credits
 

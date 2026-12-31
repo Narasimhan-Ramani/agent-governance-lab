@@ -1,4 +1,4 @@
-"""Walk through the escalation policy scenarios and print the evidence.
+﻿"""Walk through the escalation policy scenarios and print the evidence.
 
 Run from the repo root:  python scripts/demo_escalation_policy.py
 In-memory SQLite and a fake clock: nothing is written to disk.
@@ -161,6 +161,20 @@ for who, _ in cases:
     actual.append(r)
 print()
 check("resolver checks", [c[1] for c in cases], actual)
+
+header(10, "Tightened to 10, then loosened to 60 before the sweep: the 10 still applies")
+conn, clock, p = fresh()
+p.record_entry("pay-1"); print(f"   [{t(clock)}] pay-1 goes Unknown under v1 (30m)")
+clock.advance(5); change(p, 10); print(f"   [{t(clock)}] window tightened to 10m (v2)")
+clock.advance(7); change(p, 60); print(f"   [{t(clock)}] window loosened to 60m (v3)")
+clock.advance(3)
+d = p.evaluate("pay-1"); show_decision(d, clock)
+print(f"   the entry/current rule would have applied {min(d.entry_window_minutes, d.sweep_window_minutes)}m, "
+      f"so the payment would not have been due")
+print(f"   applied window is set by policy v{d.applied_policy_version}")
+check("tightening survives a later loosening", (30, 60, 10, 2, True),
+      (d.entry_window_minutes, d.sweep_window_minutes, d.applied_window_minutes,
+       d.applied_policy_version, d.due))
 
 print("=" * 72)
 passed = sum(ok for _, ok in results)

@@ -301,3 +301,43 @@ def test_the_runner_refuses_a_window_when_a_policy_is_used(env):
     with pytest.raises(ValueError):
         SweepRunner(env.db, env.record, env.gateway, use_policy=True,
                     older_than=timedelta(minutes=5))
+
+
+# ---- 30 -> 10 -> 60 through the real sweep -----------------------------------
+
+def test_a_tightening_reversed_before_the_sweep_still_escalates(env):
+    go_unknown(env)                 # minute 0, window 30
+    env.clock.advance(5)
+    change_window(env, 10)          # minute 5, tightened
+    env.clock.advance(7)
+    change_window(env, 60)          # minute 12, loosened
+    env.clock.advance(3)            # minute 15
+    result = env.handler.sweep()
+    assert result.escalated == [KEY]
+    rec = env.policy.escalation(KEY)
+    assert (rec.entry_window_minutes, rec.sweep_window_minutes) == (30, 60)
+    assert (rec.applied_window_minutes, rec.applied_policy_version) == (10, 2)
+
+
+def test_without_the_intermediate_tightening_the_same_sweep_waits(env):
+    go_unknown(env)
+    env.clock.advance(5)
+    change_window(env, 60)          # only a loosening
+    env.clock.advance(10)           # minute 15
+    result = env.handler.sweep()
+    assert result.not_stale == [KEY] and result.escalated == []
+
+
+def test_windows_count_from_the_first_entry_and_age_from_the_latest_episode(env):
+    go_unknown(env)                                   # episode 1, minute 0
+    env.clock.advance(3)
+    env.gateway.next_failures = ["timeout_before"]
+    assert env.handler.handle({**EVENT, "id": "e2"}) == OUTCOME_UNKNOWN   # episode 2, minute 3
+    env.clock.advance(2)
+    change_window(env, 10)                            # minute 5
+    env.clock.advance(2)
+    change_window(env, 60)                            # minute 7
+    env.clock.advance(7)                              # minute 14: 11 minutes into episode 2
+    result = env.handler.sweep()
+    assert result.escalated == [KEY]
+    assert env.policy.escalation(KEY).applied_window_minutes == 10

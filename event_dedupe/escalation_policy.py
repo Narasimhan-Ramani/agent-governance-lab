@@ -9,11 +9,15 @@ What it covers
    - policy_versions: append-only, one row per approved window change.
    - unknown_entries: the policy version and window in force when a
      payment first became Unknown (first record wins).
-   - applied window = min(entry window, current window), so tightening
-     reaches payments already waiting and loosening does not.
+   - applied window = the strictest window in force at any time since the
+     payment first became Unknown: the window it was stamped with and every
+     policy version approved after that. Tightening reaches payments already
+     waiting, and loosening never gives an existing payment more time, even
+     if a tightening was reversed before the next sweep.
    - governed_escalations: entry_window, sweep_window, applied_window,
-     entry and current policy versions, release hash, time of decision.
-     One escalation per payment.
+     entry and current policy versions, the policy version that set the
+     applied window, release hash, time of decision. One escalation per
+     payment.
 
 2. Change trail and maker-checker
    - A change is proposed by one person and approved by another.
@@ -92,6 +96,7 @@ class EscalationDecision:
     sweep_window_minutes: int
     applied_window_minutes: int
     due: bool
+    applied_policy_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,7 @@ class EscalationRecord:
     applied_window_minutes: int
     release_hash: str
     escalated_at: datetime
+    applied_policy_version: Optional[int] = None  # None on rows written before it existed
 
 
 _SCHEMA = """
@@ -143,7 +149,8 @@ CREATE TABLE IF NOT EXISTS governed_escalations (
     sweep_window_minutes    INTEGER NOT NULL,
     applied_window_minutes  INTEGER NOT NULL,
     release_hash            TEXT NOT NULL,
-    escalated_at            TEXT NOT NULL
+    escalated_at            TEXT NOT NULL,
+    applied_policy_version  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS resolver_grants (
@@ -213,6 +220,19 @@ class EscalationPolicy:
                         f"BEFORE {op} ON {table} BEGIN "
                         f"SELECT RAISE(ABORT, '{table} is append-only'); END;"
                     )
+            self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """Add columns introduced after a database was first created."""
+        existing = {r[1] for r in self._conn.execute("PRAGMA table_info(governed_escalations)")}
+        if "applied_policy_version" not in existing:
+            try:
+                self._conn.execute(
+                    "ALTER TABLE governed_escalations ADD COLUMN applied_policy_version INTEGER")
+            except sqlite3.OperationalError as exc:
+                # Another connection added it between our check and our ALTER.
+                if "duplicate column" not in str(exc).lower():
+                    raise
 
     # ------------------------------------------------------- policy changes
     def seed_initial(self, window_minutes: int, proposed_by: str,
@@ -329,21 +349,45 @@ class EscalationPolicy:
         return int(row[0]), int(row[1]), _parse(row[2])
 
     # ----------------------------------------------------------- decisions
+    def _strictest_since_entry(self, entry_version: int, entry_window: int,
+                               entered: datetime) -> tuple:
+        """The strictest window in force at any time since the payment entered Unknown.
+
+        Candidates are the window the payment was stamped with and the window of
+        every policy version approved after that, either later than the entry
+        time or numbered above the stamped version (the version number breaks
+        ties when a change lands at the same instant as the entry). A version
+        that was already replaced before the payment entered does not count.
+        Returns (window_minutes, policy_version): the shortest window, and the
+        earliest version that carries it.
+        """
+        candidates = [(entry_window, entry_version)]
+        for v in self.history():
+            if v.version > entry_version or v.effective_from > entered:
+                candidates.append((v.window_minutes, v.version))
+        return min(candidates)
+
     def evaluate(self, payment_key: str,
                  since: Optional[datetime] = None) -> EscalationDecision:
         """Decide whether a waiting payment is due.
 
+        The applied window is the strictest one in force since the payment first
+        became Unknown, so a tightening cannot be undone by a later loosening.
         ``since`` overrides the time the age is measured from. The durable
         sweep passes the payment's own last status change, so the policy and
-        the sweep agree on how old an Unknown payment is.
+        the sweep agree on how old an Unknown payment is. Which windows count
+        is still measured from the first entry, because the entry stamp is
+        first-record-wins.
         """
         entry_version, entry_window, entered = self._entry(payment_key)
         since = since if since is not None else entered
         policy = self.current()
-        applied = min(entry_window, policy.window_minutes)
+        applied, applied_version = self._strictest_since_entry(
+            entry_version, entry_window, entered)
         due = self._clock() - since >= timedelta(minutes=applied)
         return EscalationDecision(payment_key, since, entry_version, entry_window,
-                                  policy.version, policy.window_minutes, applied, due)
+                                  policy.version, policy.window_minutes, applied, due,
+                                  applied_version)
 
     def due_for_escalation(self, payment_keys: Iterable[str]) -> list[EscalationDecision]:
         """Decisions for keys that are due and not already escalated."""
@@ -367,6 +411,7 @@ class EscalationPolicy:
             decision.entry_policy_version, decision.entry_window_minutes,
             decision.sweep_policy_version, decision.sweep_window_minutes,
             decision.applied_window_minutes, release_hash, self._clock(),
+            decision.applied_policy_version,
         )
 
     def _insert_escalation(self, rec: EscalationRecord) -> None:
@@ -374,11 +419,11 @@ class EscalationPolicy:
             "INSERT INTO governed_escalations (payment_key, reason, "
             "entry_policy_version, entry_window_minutes, sweep_policy_version, "
             "sweep_window_minutes, applied_window_minutes, release_hash, "
-            "escalated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "escalated_at, applied_policy_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (rec.payment_key, rec.reason, rec.entry_policy_version,
              rec.entry_window_minutes, rec.sweep_policy_version,
              rec.sweep_window_minutes, rec.applied_window_minutes,
-             rec.release_hash, _iso(rec.escalated_at)),
+             rec.release_hash, _iso(rec.escalated_at), rec.applied_policy_version),
         )
 
     def record_escalation(self, decision: EscalationDecision,
@@ -406,12 +451,12 @@ class EscalationPolicy:
         row = self._conn.execute(
             "SELECT payment_key, reason, entry_policy_version, entry_window_minutes, "
             "sweep_policy_version, sweep_window_minutes, applied_window_minutes, "
-            "release_hash, escalated_at FROM governed_escalations "
+            "release_hash, escalated_at, applied_policy_version FROM governed_escalations "
             "WHERE payment_key = ?", (payment_key,),
         ).fetchone()
         if row is None:
             return None
-        return EscalationRecord(*row[:8], _parse(row[8]))
+        return EscalationRecord(*row[:8], _parse(row[8]), row[9])
 
     # ----------------------------------------------------------- resolvers
     def grant_resolver(self, resolver: str, granted_by: str) -> None:
