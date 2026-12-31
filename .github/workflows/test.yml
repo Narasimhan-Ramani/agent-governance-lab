@@ -34,3 +34,9 @@ jobs:
         run: |
           python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json --json-out report.json || true
           test -s report.json
+
+      - name: Run lab_additions tests
+        run: python -m pytest lab_additions -v
+
+      - name: Check TESTS.md is current
+        run: python scripts/gen_test_catalogue.py --check
