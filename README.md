@@ -1,4 +1,4 @@
-﻿# Agent Governance Lab
+# Agent Governance Lab
 
 A practical, open-source lab for testing governance controls around AI agents.
 Each experiment is small, runnable and makes one defensible claim. Together they test three questions that are often blended together: what changed, whether the change matters, and whether the resulting action is actually authorized.
@@ -41,13 +41,13 @@ The intended control chain is:
 
 ```text
 Detect catalogue drift
-        â†“
+        ↓
 Classify the change
-        â†“
+        ↓
 Run affected regression tests
-        â†“
+        ↓
 Check transaction authority and idempotency
-        â†“
+        ↓
 Approve, reject, or update the baseline
 ```
 
@@ -55,24 +55,24 @@ Approve, reject, or update the baseline
 
 ```text
 agent-governance-lab/
-â”œâ”€â”€ README.md
-â”œâ”€â”€ CONTRIBUTING.md
-â”œâ”€â”€ SECURITY.md
-â”œâ”€â”€ LICENSE
-â”œâ”€â”€ pyproject.toml
-â”œâ”€â”€ .gitignore
-â”œâ”€â”€ .github/
-â”‚   â”œâ”€â”€ workflows/
-â”‚   â”‚   â””â”€â”€ test.yml
-â”‚   â””â”€â”€ ISSUE_TEMPLATE/
-â”‚       â””â”€â”€ bug_report.yml
-â”œâ”€â”€ mcp_catalogue_diff/      # Experiment 1: catalogue drift detection
-â”œâ”€â”€ fixtures/                # Sample catalogues for MCP Catalogue Diff
-â”œâ”€â”€ authz_matrix/            # Experiment 2: tool permission vs transaction authority
-â”œâ”€â”€ event_dedupe/            # Experiment 3: same event twice -> one payment
-â”œâ”€â”€ lab_additions/           # Experiment 4: six follow-ups from reader feedback
-â”œâ”€â”€ scripts/                 # Demo and check scripts
-â””â”€â”€ tests/
+├── README.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── LICENSE
+├── pyproject.toml
+├── .gitignore
+├── .github/
+│   ├── workflows/
+│   │   └── test.yml
+│   └── ISSUE_TEMPLATE/
+│       └── bug_report.yml
+├── mcp_catalogue_diff/      # Experiment 1: catalogue drift detection
+├── fixtures/                # Sample catalogues for MCP Catalogue Diff
+├── authz_matrix/            # Experiment 2: tool permission vs transaction authority
+├── event_dedupe/            # Experiment 3: same event twice -> one payment
+├── lab_additions/           # Experiment 4: six follow-ups from reader feedback
+├── scripts/                 # Demo and check scripts
+└── tests/
 ```
 
 ## Requirements
@@ -103,7 +103,7 @@ python -m pip install pytest
 python -m pytest -v
 ```
 
-Every test case, grouped by experiment, is listed in TESTS.md.
+Every test case, grouped by experiment, is listed in [TESTS.md](TESTS.md).
 
 ### 4. Run one experiment
 
@@ -153,9 +153,9 @@ A normal availability check will not detect most of these conditions. The server
 MCP Catalogue Diff provides a small control point:
 
 ```text
-Approved catalogue â”€â”€â”
-                     â”œâ”€â”€ Compare â”€â”€> Human report
-Live catalogue â”€â”€â”€â”€â”€â”€â”˜              JSON report
+Approved catalogue ──┐
+                     ├── Compare ──> Human report
+Live catalogue ──────┘              JSON report
                                     CI exit code
 ```
 
@@ -505,7 +505,7 @@ See `authz_matrix/README.md` for the scenarios and test cases.
 
 ## Experiment 3: Event Dedupe
 
-**Same event delivered twice â†’ exactly one payment.**
+**Same event delivered twice → exactly one payment.**
 
 An event-triggered agent pays invoices. Azure Event Grid delivers events at least once and, by default, retries for up to 24 hours, so the same invoice event can arrive more than once, sometimes hours apart.
 
