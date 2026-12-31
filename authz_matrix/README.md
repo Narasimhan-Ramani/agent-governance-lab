@@ -1,3 +1,5 @@
+[Agent Governance Lab](../README.md) / Authority Matrix <!-- nav:top -->
+
 # Authority Matrix: Tool Permission Is Not Transaction Authority
 
 > An agent being permitted to call `issue_refund` does not mean every refund the agent requests is authorized.
@@ -23,6 +25,29 @@ The business service still needs to answer questions such as:
 This lab turns that distinction into executable Python tests.
 
 ---
+
+## Contents
+
+<!-- nav:contents -->
+- [Why this matters](#why-this-matters)
+- [Architecture](#architecture)
+- [Design principle](#design-principle)
+- [Authority matrix](#authority-matrix)
+- [The split-refund test](#the-split-refund-test)
+- [Repository structure](#repository-structure)
+- [Decision flow](#decision-flow)
+- [Evidence records](#evidence-records)
+- [Running the tests](#running-the-tests)
+- [Why no LLM is involved in authorization](#why-no-llm-is-involved-in-authorization)
+- [What this lab does not claim](#what-this-lab-does-not-claim)
+- [Important production gaps](#important-production-gaps)
+- [Security boundary](#security-boundary)
+- [Threats the matrix currently exercises](#threats-the-matrix-currently-exercises)
+- [Suggested next experiments](#suggested-next-experiments)
+- [Design takeaway](#design-takeaway)
+- [Contributing](#contributing)
+- [Repository](#repository)
+- [Cases added from reader suggestions](#cases-added-from-reader-suggestions)
 
 ## Why this matters
 
@@ -824,3 +849,10 @@ only asserts "denied" cannot tell these apart.
 
 Concurrent requests (two callers passing against the same remaining balance) and
 persistence of idempotency keys. This lab keeps both in memory, in one process.
+
+---
+
+<!-- nav:footer -->
+Back to [Repository README](../README.md) | [Test catalogue](../TESTS.md)
+
+Related: [Event Dedupe](../event_dedupe/README.md) | [MCP Catalogue Diff](../mcp_catalogue_diff/README.md) | [Lab additions](../lab_additions/README.md)

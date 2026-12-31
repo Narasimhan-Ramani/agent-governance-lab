@@ -7,10 +7,10 @@ Each experiment is small, runnable and makes one defensible claim. Together they
 
 | Experiment | Question it answers | Folder |
 |---|---|---|
-| **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | `mcp_catalogue_diff/` |
-| **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | `authz_matrix/` |
-| **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | `event_dedupe/` |
-| **Lab additions** | Six follow-ups from reader questions: does identity come from a verified assertion, does an approval cover every argument, and does a missing check stop the chain? | `lab_additions/` |
+| **MCP Catalogue Diff** | What changed in an MCP tool catalogue since it was approved? | [`mcp_catalogue_diff/`](mcp_catalogue_diff/README.md) |
+| **Authority Matrix** | The agent may call a tool, but is this specific transaction authorized? | [`authz_matrix/`](authz_matrix/README.md) |
+| **Event Dedupe** | If the same event is delivered twice, is there exactly one payment? | [`event_dedupe/`](event_dedupe/README.md) |
+| **Lab additions** | Six follow-ups from reader questions: does identity come from a verified assertion, does an approval cover every argument, and does a missing check stop the chain? | [`lab_additions/`](lab_additions/README.md) |
 
 Each experiment folder has its own README with the scenario, the test cases and the limits of the model.
 
@@ -28,7 +28,7 @@ These are lab models, not production code. Most experiments keep state in memory
 | Lab additions | 39 |
 | **Total** | **155** |
 
-Every test case is listed in `TESTS.md`, which is generated from the code and checked in CI. The tests run on Python 3.10 to 3.13. These are lab models: SQLite and fakes, with no real payment gateway, message broker, identity provider or MCP server.
+Every test case is listed in [`TESTS.md`](TESTS.md), which is generated from the code and checked in CI. The tests run on Python 3.10 to 3.13. These are lab models: SQLite and fakes, with no real payment gateway, message broker, identity provider or MCP server.
 
 ## Governance model
 
@@ -157,7 +157,7 @@ python -m mcp_catalogue_diff fixtures/approved.json fixtures/changed.json
 
 Add `--fail-on-drift` to use it as a CI gate.
 
-See `mcp_catalogue_diff/README.md` for the checks, input format, exit codes, report format and review guidance.
+See [`mcp_catalogue_diff/README.md`](mcp_catalogue_diff/README.md) for the checks, input format, exit codes, report format and review guidance.
 
 ## Experiment 2: Authority Matrix
 
@@ -167,7 +167,7 @@ A gateway, agent runtime or MCP tool registry can decide whether an agent may in
 
 This experiment places that decision in deterministic business logic and turns it into executable Python tests.
 
-See `authz_matrix/README.md` for the scenarios and test cases.
+See [`authz_matrix/README.md`](authz_matrix/README.md) for the scenarios and test cases.
 
 ## Experiment 3: Event Dedupe
 
@@ -187,7 +187,7 @@ Two tests pay twice on purpose to show the failure modes: a dedupe memory shorte
 python -m pytest event_dedupe/test_event_dedupe.py -v
 ```
 
-Test case suggested by Gautam Kumar. See `event_dedupe/README.md` for the full test table and limits.
+Test case suggested by Gautam Kumar. See [`event_dedupe/README.md`](event_dedupe/README.md) for the full test table and limits.
 
 **Part 2 (durable).** `event_dedupe/durable.py` keeps the same checks in SQLite, so claims survive a restart and two handlers racing for one payment pay once. A timeout after a charge is recorded as Unknown, never as failed. After 30 minutes by default (or the window from an attached escalation policy), a sweep re-checks each Unknown payment with the gateway using the original payment key. If it finds no charge, it escalates once, queues one notification, and lets a named person resolve the payment with evidence. The evidence is not independently verified.
 
@@ -212,7 +212,7 @@ python -m pytest lab_additions -v
 
 The identity provider is a fake HMAC signer, so it shows where identity is checked, not how Entra or any real IdP behaves. `window_history` models the rule; `escalation_policy.py` still uses entry/current. No test here touches a real broker, sanctions list or payment gateway.
 
-Questions from Vinoth K, Stephanie Hills, Angelena Magoula, Dr Srinivas Padmanabhuni, Parul Mohan, Bhhavin Pandya, Shivam Pant and Himanshu Joshi. See `lab_additions/README.md`.
+Questions from Vinoth K, Stephanie Hills, Angelena Magoula, Dr Srinivas Padmanabhuni, Parul Mohan, Bhhavin Pandya, Shivam Pant and Himanshu Joshi. See [`lab_additions/README.md`](lab_additions/README.md).
 
 ## CI integration
 

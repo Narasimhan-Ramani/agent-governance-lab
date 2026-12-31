@@ -6,6 +6,22 @@ A small Python command-line tool that compares an approved Model Context Protoco
 
 MCP Catalogue Diff is intentionally narrow. It detects **configuration change**. It does not claim that every change is harmful, that model behaviour changed, or that a security incident occurred. Those questions require separate behavioural and security tests.
 
+## Contents
+
+<!-- nav:contents -->
+- [Why it exists](#why-it-exists)
+- [Checks performed](#checks-performed)
+- [Checks deliberately not performed](#checks-deliberately-not-performed)
+- [Compare the sample catalogues](#compare-the-sample-catalogues)
+- [Command-line usage](#command-line-usage)
+- [Exit codes](#exit-codes)
+- [Input format](#input-format)
+- [How comparison works](#how-comparison-works)
+- [JSON report example](#json-report-example)
+- [Suggested governance workflow](#suggested-governance-workflow)
+- [Risk-based review guidance](#risk-based-review-guidance)
+- [Troubleshooting](#troubleshooting)
+
 ## Why it exists
 
 MCP makes it easier to expose tools and data to AI agents. That convenience also creates a governance problem: an MCP server can change independently of the agent that consumes it.
@@ -364,3 +380,10 @@ That is expected when `--fail-on-drift` is supplied and drift is found. Review t
 ### CI returns exit code 2
 
 The input was invalid or an execution error occurred. Check file paths and JSON validity first.
+
+---
+
+<!-- nav:footer -->
+Back to [Repository README](../README.md) | [Test catalogue](../TESTS.md)
+
+Related: [Authority Matrix](../authz_matrix/README.md)

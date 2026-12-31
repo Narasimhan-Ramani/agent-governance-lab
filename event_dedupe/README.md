@@ -1,3 +1,5 @@
+[Agent Governance Lab](../README.md) / Event Dedupe <!-- nav:top -->
+
 # Event dedupe: same event delivered twice → one payment
 
 An event-triggered agent pays invoices. Azure Event Grid delivers events **at least once**, so the same
@@ -757,11 +759,11 @@ python -m pytest tests/test_escalation_policy.py -v
 Limits:
 
 - SQLite and fake services. Not tested on Azure or against a real gateway.
-- Identities are plain strings that nothing authenticates. Signed, short-lived assertions are modelled separately in `lab_additions/identity_assertions/`, not wired in here.
+- Identities are plain strings that nothing authenticates. Signed, short-lived assertions are modelled separately in [`lab_additions/identity_assertions/`](../lab_additions/identity_assertions/README.md), not wired in here.
 - The append-only triggers are a guard against normal SQL. They are not tamper-proofing.
 - The release hash records the code, not the deployed environment.
 - Not yet built: amount or period tiers, cumulative counterparty exposure, separate alert timing, and a finance view.
-- The applied window is min(entry, current), so 30 -> 10 -> 60 before a sweep applies 30 and the 10 is lost. `lab_additions/window_history/` models a strictest-since-entry rule; this module does not use it yet.
+- The applied window is min(entry, current), so 30 -> 10 -> 60 before a sweep applies 30 and the 10 is lost. [`lab_additions/window_history/`](../lab_additions/window_history/README.md) models a strictest-since-entry rule; this module does not use it yet.
 
 Design points came from comments on the earlier posts: Angelena Magoula (asymmetric in-flight rule, maker-checker, audit fields), Mann Limbachiya (immediate flag versus sweep), Gautam Kumar (finance visibility) and Pankaj Ikhar (reconcile past a threshold).
 
@@ -833,3 +835,10 @@ This is the design, not something the lab tests against real services.
 - **Pankaj Ikhar** recommended enforcing a unique payment intent at the database level with an atomic claim, passing the same idempotency key to the payment provider, and reconciling payments that stay unknown beyond a threshold.
 - **Angelena Magoula** suggested logging rejected duplicates as audit exceptions, keeping that log append-only, recording the winning transaction ID, and routing unresolved unknown timeouts to an exception queue for finance.
 - **Mann Limbachiya** asked whether an unknown payment should raise a human-intervention flag or wait for the next sweep, which led to the sweep, the escalation and the notification outbox.
+
+---
+
+<!-- nav:footer -->
+Back to [Repository README](../README.md) | [Test catalogue](../TESTS.md)
+
+Related: [Authority Matrix](../authz_matrix/README.md) | [Lab additions](../lab_additions/README.md)
